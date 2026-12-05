@@ -1,0 +1,504 @@
+/* Triforce co-op server (draft): lobbies of up to NP_MAX_PLAYERS, each one shared world. It relays and arbitrates, it never
+   runs the game. One thread, non-blocking sockets, poll().
+
+   Per connection: HELLO (version, name) -> WELCOME; JOIN (lobby, password) -> JOINED + PEER_IN to the others. Then POSE and
+   EVENT are relayed to the lobby's others with the sender's id put in front by the server; SAVE chunks are merged into the
+   lobby's copy (np_merge_rule) and the merged chunk goes to the others only when it changed. A late joiner gets every chunk
+   the lobby has. Every frame is checked for its size and its state; a connection over its byte rate is closed.
+
+   Usage: triforce-coop-server [--port N] [--bind ADDR] [--max-lobbies N] */
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET Sock;
+#define BAD_SOCK INVALID_SOCKET
+#define poll WSAPoll
+#define sock_close closesocket
+#define WOULD_BLOCK() (WSAGetLastError() == WSAEWOULDBLOCK)
+#else
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+typedef int Sock;
+#define BAD_SOCK (-1)
+#define sock_close close
+#define WOULD_BLOCK() (errno == EAGAIN || errno == EWOULDBLOCK)
+#endif
+#include <stdarg.h>
+#include <time.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "netplay_proto.h"
+
+#define MAX_CONNS 256
+#define OUT_CAP (256u << 10)           /* a client this far behind is dropped */
+#define RATE_BYTES 64000.0             /* a second, steady */
+#define RATE_BURST 192000.0
+#define HELLO_MS 10000                 /* to say HELLO and JOIN after connecting */
+
+typedef struct {
+    Sock fd;
+    int state;                          /* 0 free, 1 connected, 2 said hello, 3 in a lobby */
+    int lobby;
+    uint8_t id;
+    char name[NP_NAME + 1];
+    char addr[64];
+    uint8_t in[NP_HEADER + NP_MAX_PAYLOAD];
+    size_t in_n;
+    uint8_t *out;
+    size_t out_n;
+    double tokens;
+    long long since_ms, rate_ms;
+    int closing;                        /* close once the output is sent */
+} Conn;
+
+typedef struct {
+    int used;
+    char name[NP_NAME + 1];
+    char password[NP_PASSWORD + 1];
+    uint8_t *chunk[NP_MAX_CHUNKS];
+    uint16_t chunk_n[NP_MAX_CHUNKS];
+} Lobby;
+
+static Conn conns[MAX_CONNS];
+static Lobby *lobbies;
+static int max_lobbies = 64;
+
+static long long now_ms(void) {
+#ifdef _WIN32
+    return (long long)GetTickCount64();
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+#endif
+}
+
+static void say(const char *fmt, ...) {
+    char line[512];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(line, sizeof line, fmt, a);
+    va_end(a);
+    time_t t = time(NULL);
+    char ts[32];
+    strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", localtime(&t));
+    printf("[%s] %s\n", ts, line);
+    fflush(stdout);
+}
+
+static int set_nonblocking(Sock s) {
+#ifdef _WIN32
+    u_long on = 1;
+    return ioctlsocket(s, FIONBIO, &on) == 0;
+#else
+    const int f = fcntl(s, F_GETFL, 0);
+    return f >= 0 && fcntl(s, F_SETFL, f | O_NONBLOCK) == 0;
+#endif
+}
+
+/* a fixed-size name field: printable ASCII, NUL-padded, 1 character at least (password: may be empty) */
+static int take_text(const uint8_t *p, size_t cap, char *out, int may_be_empty) {
+    size_t n = 0;
+    while (n < cap && p[n]) n++;
+    for (size_t i = n; i < cap; i++)
+        if (p[i]) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (p[i] < 0x20 || p[i] > 0x7e) return 0;
+    memcpy(out, p, n), out[n] = 0;
+    return n > 0 || may_be_empty;
+}
+
+static int same_secret(const char *a, const char *b) {   /* (every byte looked at whatever matches) */
+    unsigned char d = 0;
+    for (size_t i = 0; i <= NP_PASSWORD; i++) d |= (unsigned char)(a[i] ^ b[i]);
+    return d == 0;
+}
+
+static void send_frame(Conn *c, uint8_t type, const void *a, size_t an, const void *b, size_t bn) {
+    const size_t n = an + bn;
+    if (c->closing || n > NP_MAX_PAYLOAD) return;
+    if (c->out_n + NP_HEADER + n > OUT_CAP) {
+        say("%s (%s): too far behind, dropped", c->name, c->addr);
+        c->closing = 2;
+        return;
+    }
+    uint8_t *o = c->out + c->out_n;
+    o[0] = (uint8_t)n, o[1] = (uint8_t)(n >> 8), o[2] = type;
+    if (an) memcpy(o + NP_HEADER, a, an);
+    if (bn) memcpy(o + NP_HEADER + an, b, bn);
+    c->out_n += NP_HEADER + n;
+}
+
+static void send_error(Conn *c, uint8_t code, const char *text) {
+    send_frame(c, NP_ERROR, &code, 1, text, strlen(text));
+    c->closing = 1;
+    say("%s (%s): %s", c->name[0] ? c->name : "?", c->addr, text);
+}
+
+static void to_lobby(int lobby, const Conn *except, uint8_t type, const void *a, size_t an, const void *b, size_t bn) {
+    for (int i = 0; i < MAX_CONNS; i++)
+        if (conns[i].state == 3 && conns[i].lobby == lobby && &conns[i] != except) send_frame(&conns[i], type, a, an, b, bn);
+}
+
+static int lobby_count(int lobby) {
+    int n = 0;
+    for (int i = 0; i < MAX_CONNS; i++) n += conns[i].state == 3 && conns[i].lobby == lobby;
+    return n;
+}
+
+static void lobby_free(int l) {
+    for (int k = 0; k < NP_MAX_CHUNKS; k++) free(lobbies[l].chunk[k]);
+    memset(&lobbies[l], 0, sizeof lobbies[l]);
+}
+
+static void leave(Conn *c) {
+    if (c->state != 3) return;
+    const int l = c->lobby;
+    c->state = 2;
+    to_lobby(l, c, NP_PEER_OUT, &c->id, 1, NULL, 0);
+    say("%s left lobby '%s' (%d left)", c->name, lobbies[l].name, lobby_count(l));
+    if (!lobby_count(l)) {
+        say("lobby '%s' closed", lobbies[l].name);
+        lobby_free(l);
+    }
+}
+
+static void conn_close(Conn *c) {
+    leave(c);
+    if (c->fd != BAD_SOCK) sock_close(c->fd);
+    free(c->out);
+    memset(c, 0, sizeof *c);
+    c->fd = BAD_SOCK;
+}
+
+static void join(Conn *c, const uint8_t *p, size_t n) {
+    char lname[NP_NAME + 1], pass[NP_PASSWORD + 1];
+    memset(pass, 0, sizeof pass);
+    if (n != NP_NAME + NP_PASSWORD || !take_text(p, NP_NAME, lname, 0) || !take_text(p + NP_NAME, NP_PASSWORD, pass, 1)) {
+        send_error(c, NP_ERR_NAME, "the lobby's name or password is not printable text");
+        return;
+    }
+    int l = -1, free_l = -1;
+    for (int i = 0; i < max_lobbies; i++) {
+        if (lobbies[i].used && !strcmp(lobbies[i].name, lname)) l = i;
+        if (!lobbies[i].used && free_l < 0) free_l = i;
+    }
+    if (l < 0) {
+        if (free_l < 0) {
+            send_error(c, NP_ERR_FULL, "the server has no room for another lobby");
+            return;
+        }
+        l = free_l;
+        lobbies[l].used = 1;
+        snprintf(lobbies[l].name, sizeof lobbies[l].name, "%s", lname);
+        memset(lobbies[l].password, 0, sizeof lobbies[l].password);
+        memcpy(lobbies[l].password, pass, strlen(pass));
+        say("lobby '%s' made by %s", lname, c->name);
+    } else if (!same_secret(lobbies[l].password, pass)) {
+        send_error(c, NP_ERR_PASSWORD, "wrong lobby password");
+        return;
+    }
+    uint32_t taken = 0;
+    for (int i = 0; i < MAX_CONNS; i++)
+        if (conns[i].state == 3 && conns[i].lobby == l) taken |= 1u << conns[i].id;
+    int id = -1;
+    for (int k = 1; k <= NP_MAX_PLAYERS && id < 0; k++)
+        if (!(taken & (1u << k))) id = k;
+    if (id < 0) {
+        send_error(c, NP_ERR_FULL, "the lobby is full");
+        return;
+    }
+    c->lobby = l, c->id = (uint8_t)id, c->state = 3;
+    /* JOINED: the lobby, the id, and the others */
+    uint8_t buf[NP_NAME + 2 + NP_MAX_PLAYERS * (1 + NP_NAME)];
+    memset(buf, 0, sizeof buf);
+    memcpy(buf, lname, strlen(lname));
+    buf[NP_NAME] = c->id;
+    size_t at = NP_NAME + 2;
+    uint8_t count = 0;
+    uint8_t me[1 + NP_NAME];
+    memset(me, 0, sizeof me);
+    me[0] = c->id, memcpy(me + 1, c->name, strlen(c->name));
+    for (int i = 0; i < MAX_CONNS; i++) {
+        const Conn *o = &conns[i];
+        if (o == c || o->state != 3 || o->lobby != l) continue;
+        buf[at] = o->id, memcpy(buf + at + 1, o->name, strlen(o->name));
+        at += 1 + NP_NAME, count++;
+    }
+    buf[NP_NAME + 1] = count;
+    send_frame(c, NP_JOINED, buf, at, NULL, 0);
+    to_lobby(l, c, NP_PEER_IN, me, sizeof me, NULL, 0);
+    for (int k = 0; k < NP_MAX_CHUNKS; k++)   /* (a late joiner: the lobby's whole save so far) */
+        if (lobbies[l].chunk[k]) {
+            uint8_t head[3] = {NP_SERVER_ID, (uint8_t)k, (uint8_t)(k >> 8)};
+            send_frame(c, NP_SAVE, head, 3, lobbies[l].chunk[k], lobbies[l].chunk_n[k]);
+        }
+    say("%s joined lobby '%s' as player %d (%d in it)", c->name, lname, id, lobby_count(l));
+}
+
+static void save_chunk(Conn *c, const uint8_t *p, size_t n) {
+    if (n < 3 || n - 2 > NP_MAX_CHUNK) {
+        send_error(c, NP_ERR_BAD, "a save chunk of a wrong size");
+        return;
+    }
+    const uint16_t k = (uint16_t)(p[0] | p[1] << 8);
+    const uint8_t *d = p + 2;
+    const uint16_t dn = (uint16_t)(n - 2);
+    if (k >= NP_MAX_CHUNKS) {
+        send_error(c, NP_ERR_BAD, "a save chunk past the last");
+        return;
+    }
+    Lobby *L = &lobbies[c->lobby];
+    if (!L->chunk[k]) {
+        L->chunk[k] = (uint8_t *)calloc(1, NP_MAX_CHUNK);
+        if (!L->chunk[k]) return;
+    } else if (L->chunk_n[k] != dn && np_merge_rule(k) != NP_MERGE_REPLACE) {
+        send_error(c, NP_ERR_BAD, "a save chunk whose size changed");
+        return;
+    }
+    uint8_t *m = L->chunk[k];
+    int changed = L->chunk_n[k] != dn;
+    for (uint16_t i = 0; i < dn; i++) {
+        const uint8_t was = m[i];
+        switch (np_merge_rule(k)) {
+        case NP_MERGE_OR: m[i] |= d[i]; break;
+        case NP_MERGE_MAX_U8: if (d[i] > m[i]) m[i] = d[i]; break;
+        default: m[i] = d[i]; break;
+        }
+        changed |= m[i] != was;
+    }
+    L->chunk_n[k] = dn;
+    if (!changed) return;   /* (nothing new: nobody told) */
+    uint8_t head[3] = {NP_SERVER_ID, (uint8_t)k, (uint8_t)(k >> 8)};
+    to_lobby(c->lobby, NULL, NP_SAVE, head, 3, m, dn);   /* (the sender too: its copy may be behind the merge) */
+}
+
+static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
+    if (c->state == 1) {
+        if (type != NP_HELLO) {
+            send_error(c, NP_ERR_ORDER, "HELLO first");
+            return;
+        }
+        if (n != 2 + NP_NAME) {
+            send_error(c, NP_ERR_BAD, "a HELLO of a wrong size");
+            return;
+        }
+        const unsigned v = p[0] | p[1] << 8;
+        if (v != NP_PROTO_VERSION) {
+            char t[96];
+            snprintf(t, sizeof t, "this server speaks version %d, the game %u: update one of them", NP_PROTO_VERSION, v);
+            send_error(c, NP_ERR_VERSION, t);
+            return;
+        }
+        if (!take_text(p + 2, NP_NAME, c->name, 0)) {
+            send_error(c, NP_ERR_NAME, "the player's name is not printable text");
+            return;
+        }
+        c->state = 2;
+        const uint8_t w[2] = {0, NP_TICK_HZ};
+        send_frame(c, NP_WELCOME, w, 2, NULL, 0);
+        say("%s (%s) said hello", c->name, c->addr);
+        return;
+    }
+    switch (type) {
+    case NP_PING: if (n == 4) send_frame(c, NP_PONG, p, 4, NULL, 0); return;
+    case NP_PONG: return;
+    case NP_JOIN:
+        if (c->state == 3) leave(c);
+        join(c, p, n);
+        return;
+    case NP_LEAVE: leave(c); return;
+    default: break;
+    }
+    if (c->state != 3) {
+        send_error(c, NP_ERR_ORDER, "JOIN a lobby first");
+        return;
+    }
+    switch (type) {
+    case NP_POSE:
+        if (n != sizeof(NpPose)) send_error(c, NP_ERR_BAD, "a pose of a wrong size");
+        else to_lobby(c->lobby, c, NP_POSE, &c->id, 1, p, n);
+        return;
+    case NP_EVENT:
+        if (n < 2 || n > NP_MAX_PAYLOAD - 1) send_error(c, NP_ERR_BAD, "an event of a wrong size");
+        else to_lobby(c->lobby, c, NP_EVENT, &c->id, 1, p, n);
+        return;
+    case NP_SAVE: save_chunk(c, p, n); return;
+    default: send_error(c, NP_ERR_BAD, "a frame of an unknown type");
+    }
+}
+
+static void on_readable(Conn *c) {
+    for (;;) {
+        const size_t want = sizeof c->in - c->in_n;
+        const long r = (long)recv(c->fd, (char *)c->in + c->in_n, (int)want, 0);
+        if (r == 0) {
+            c->closing = 2;
+            return;
+        }
+        if (r < 0) {
+            if (!WOULD_BLOCK()) c->closing = 2;
+            return;
+        }
+        /* (the rate: bytes a second, with a burst) */
+        const long long t = now_ms();
+        c->tokens += (t - c->rate_ms) * (RATE_BYTES / 1000.0), c->rate_ms = t;
+        if (c->tokens > RATE_BURST) c->tokens = RATE_BURST;
+        c->tokens -= (double)r;
+        if (c->tokens < 0) {
+            send_error(c, NP_ERR_RATE, "sending too fast");
+            return;
+        }
+        c->in_n += (size_t)r;
+        size_t at = 0;
+        while (c->in_n - at >= NP_HEADER && !c->closing) {
+            const size_t n = c->in[at] | (size_t)c->in[at + 1] << 8;
+            if (n > NP_MAX_PAYLOAD) {
+                send_error(c, NP_ERR_BAD, "a frame too large");
+                return;
+            }
+            if (c->in_n - at < NP_HEADER + n) break;
+            on_frame(c, c->in[at + 2], c->in + at + NP_HEADER, n);
+            at += NP_HEADER + n;
+        }
+        memmove(c->in, c->in + at, c->in_n - at);
+        c->in_n -= at;
+        if (c->closing) return;
+    }
+}
+
+static void on_writable(Conn *c) {
+    while (c->out_n) {
+        const long w = (long)send(c->fd, (const char *)c->out, (int)c->out_n, 0);
+        if (w <= 0) {
+            if (w < 0 && !WOULD_BLOCK()) c->closing = 2;
+            return;
+        }
+        memmove(c->out, c->out + w, c->out_n - (size_t)w);
+        c->out_n -= (size_t)w;
+    }
+}
+
+static void accept_all(Sock ls) {
+    for (;;) {
+        struct sockaddr_storage a;
+        socklen_t al = sizeof a;
+        const Sock s = accept(ls, (struct sockaddr *)&a, &al);
+        if (s == BAD_SOCK) return;
+        Conn *c = NULL;
+        for (int i = 0; i < MAX_CONNS && !c; i++)
+            if (!conns[i].state) c = &conns[i];
+        if (!c || !set_nonblocking(s)) {
+            sock_close(s);
+            continue;
+        }
+        memset(c, 0, sizeof *c);
+        c->out = (uint8_t *)malloc(OUT_CAP);
+        if (!c->out) {
+            sock_close(s);
+            continue;
+        }
+        const int on = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof on);
+        c->fd = s, c->state = 1, c->since_ms = c->rate_ms = now_ms(), c->tokens = RATE_BURST;
+        char host[INET6_ADDRSTRLEN] = "?";
+        if (a.ss_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)&a)->sin_addr, host, sizeof host);
+        else if (a.ss_family == AF_INET6) inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&a)->sin6_addr, host, sizeof host);
+        snprintf(c->addr, sizeof c->addr, "%s", host);
+    }
+}
+
+int main(int argc, char **argv) {
+    int port = NP_DEFAULT_PORT;
+    const char *bind_to = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--bind") && i + 1 < argc) bind_to = argv[++i];
+        else if (!strcmp(argv[i], "--max-lobbies") && i + 1 < argc) max_lobbies = atoi(argv[++i]);
+        else {
+            fprintf(stderr, "usage: %s [--port N] [--bind ADDR] [--max-lobbies N]\n", argv[0]);
+            return 2;
+        }
+    }
+    if (port <= 0 || port > 65535 || max_lobbies <= 0 || max_lobbies > 4096) {
+        fprintf(stderr, "a port 1-65535 and 1-4096 lobbies, please\n");
+        return 2;
+    }
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa)) return 1;
+#else
+    signal(SIGPIPE, SIG_IGN);
+#endif
+    lobbies = (Lobby *)calloc((size_t)max_lobbies, sizeof *lobbies);
+    if (!lobbies) return 1;
+    for (int i = 0; i < MAX_CONNS; i++) conns[i].fd = BAD_SOCK;
+    const Sock ls = socket(AF_INET6, SOCK_STREAM, 0);
+    if (ls == BAD_SOCK) {
+        perror("socket");
+        return 1;
+    }
+    const int on = 1, off = 0;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char *)&on, sizeof on);
+    setsockopt(ls, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&off, sizeof off);   /* (IPv4 too, as ::ffff:a.b.c.d) */
+    struct sockaddr_in6 a;
+    memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6, a.sin6_port = htons((uint16_t)port), a.sin6_addr = in6addr_any;
+    if (bind_to) {
+        char mapped[80];
+        snprintf(mapped, sizeof mapped, strchr(bind_to, ':') ? "%s" : "::ffff:%s", bind_to);
+        if (inet_pton(AF_INET6, mapped, &a.sin6_addr) != 1) {
+            fprintf(stderr, "--bind: not an address: %s\n", bind_to);
+            return 2;
+        }
+    }
+    if (bind(ls, (struct sockaddr *)&a, sizeof a) || listen(ls, 32) || !set_nonblocking(ls)) {
+        perror("listen");
+        return 1;
+    }
+    say("Triforce co-op server (protocol %d) on port %d, up to %d lobbies of %d", NP_PROTO_VERSION, port, max_lobbies, NP_MAX_PLAYERS);
+    say("draft: no encryption yet; the lobby password travels in the clear");
+    struct pollfd fds[MAX_CONNS + 1];
+    for (;;) {
+        int n = 0, who[MAX_CONNS + 1];
+        fds[n].fd = ls, fds[n].events = POLLIN, fds[n].revents = 0, who[n++] = -1;
+        for (int i = 0; i < MAX_CONNS; i++)
+            if (conns[i].state) {
+                fds[n].fd = conns[i].fd, fds[n].events = POLLIN | (conns[i].out_n ? POLLOUT : 0), fds[n].revents = 0;
+                who[n++] = i;
+            }
+        if (poll(fds, (unsigned)n, 1000) < 0) continue;
+        const long long t = now_ms();
+        for (int k = 0; k < n; k++) {
+            if (who[k] < 0) {
+                if (fds[k].revents & POLLIN) accept_all(ls);
+                continue;
+            }
+            Conn *c = &conns[who[k]];
+            if (fds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) c->closing = 2;
+            if (!c->closing && (fds[k].revents & POLLIN)) on_readable(c);
+            if (c->out_n && (fds[k].revents & POLLOUT || c->closing == 1)) on_writable(c);
+        }
+        for (int i = 0; i < MAX_CONNS; i++) {
+            Conn *c = &conns[i];
+            if (!c->state) continue;
+            if (c->state < 3 && t - c->since_ms > HELLO_MS && !c->closing) send_error(c, NP_ERR_ORDER, "too slow to join a lobby");
+            if (c->out_n) on_writable(c);
+            if (c->closing == 2 || (c->closing == 1 && !c->out_n)) {
+                if (c->name[0]) say("%s (%s) disconnected", c->name, c->addr);
+                conn_close(c);
+            }
+        }
+    }
+}
