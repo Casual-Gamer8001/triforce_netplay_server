@@ -1,0 +1,277 @@
+/* A test client for the server, speaking the same protocol and encryption as the game (src/netplay_proto.h, netplay_crypto.h).
+     test-client smoke [host] [port]                 two players, a wrong password, a pose relayed with its sender, save chunks
+                                                     merged (only changes sent), a late joiner, ping, leave
+     test-client peer LOBBY PASSWORD [seconds] [host] [port]   a stand-in player: joins, sends a still pose at the tick, and
+                                                     says what it hears (who joins, how many poses, where they are) */
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET Sock;
+#define sock_close closesocket
+#else
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+typedef int Sock;
+#define sock_close close
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../src/netplay_proto.h"
+#include "../src/netplay_crypto.h"
+
+typedef struct {
+    Sock fd;
+    NpSession ses;
+    uint8_t in[2 + NP_SEALED_MAX];
+    size_t in_n;
+    uint8_t id;
+} Client;
+
+static const char *host = "127.0.0.1", *port = "27620";
+
+static void die(const char *what) {
+    fprintf(stderr, "FAIL: %s\n", what);
+    exit(1);
+}
+#define CHECK(c, what) do { if (!(c)) die(what); } while (0)
+
+static long long now_ms(void) {
+#ifdef _WIN32
+    return (long long)GetTickCount64();
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+#endif
+}
+
+static void send_raw(Client *c, const uint8_t *p, size_t n) {
+    while (n) {
+        const long w = (long)send(c->fd, (const char *)p, (int)n, 0);
+        CHECK(w > 0, "send");
+        p += w, n -= (size_t)w;
+    }
+}
+static void send_frame(Client *c, uint8_t type, const void *p, size_t n) {
+    uint8_t buf[2 + NP_SEALED_MAX];
+    send_raw(c, buf, np_seal(&c->ses.tx, buf, type, p, n, NULL, 0));
+}
+
+/* the next frame within ms: 1 and its type and payload (in c->in, good until the next call); 0 none in time */
+static uint8_t frame_buf[NP_MAX_PAYLOAD];
+static int recv_frame(Client *c, int ms, uint8_t *type, uint8_t **payload, size_t *size) {
+    const long long until = now_ms() + ms;
+    for (;;) {
+        if (c->in_n >= 2) {
+            const size_t n = c->in[0] | (size_t)c->in[1] << 8;
+            CHECK(n <= NP_SEALED_MAX, "a frame too large");
+            if (c->in_n >= 2 + n) {
+                uint8_t *pl;
+                CHECK(np_open(&c->ses.rx, c->in, c->in + 2, n, type, &pl, size), "a frame that does not open");
+                memcpy(frame_buf, pl, *size);
+                memmove(c->in, c->in + 2 + n, c->in_n - 2 - n);
+                c->in_n -= 2 + n;
+                *payload = frame_buf;
+                return 1;
+            }
+        }
+        const long long left = until - now_ms();
+        if (left <= 0) return 0;
+        struct pollfd pf = {c->fd, POLLIN, 0};
+        if (poll(&pf, 1, (int)left) <= 0) continue;
+        const long r = (long)recv(c->fd, (char *)c->in + c->in_n, (int)(sizeof c->in - c->in_n), 0);
+        CHECK(r > 0, "the server closed the connection");
+        c->in_n += (size_t)r;
+    }
+}
+
+static void connect_to(Client *c) {
+    memset(c, 0, sizeof *c);
+    struct addrinfo hints, *res;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_socktype = SOCK_STREAM;
+    CHECK(!getaddrinfo(host, port, &hints, &res), "resolve");
+    c->fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    CHECK(c->fd >= 0 && !connect(c->fd, res->ai_addr, (int)res->ai_addrlen), "connect");
+    freeaddrinfo(res);
+    uint8_t secret[32], pub[32], hello[NP_HEADER + 2 + 32];
+    CHECK(np_keypair(secret, pub), "random");
+    hello[0] = 34, hello[1] = 0, hello[2] = NP_KEY, hello[3] = NP_PROTO_VERSION & 0xff, hello[4] = NP_PROTO_VERSION >> 8;
+    memcpy(hello + 5, pub, 32);
+    send_raw(c, hello, sizeof hello);
+    uint8_t reply[NP_HEADER + 32];
+    size_t got = 0;
+    while (got < sizeof reply) {
+        const long r = (long)recv(c->fd, (char *)reply + got, (int)(sizeof reply - got), 0);
+        CHECK(r > 0, "no key from the server");
+        got += (size_t)r;
+    }
+    CHECK(reply[2] == NP_KEY && reply[0] == 32, "the server's key frame");
+    CHECK(np_session(&c->ses, secret, pub, reply + 3, 1), "the session");
+    crypto_wipe(secret, sizeof secret);
+}
+
+static void hello(Client *c, const char *name) {
+    uint8_t p[NP_NAME] = {0}, t, *pl;
+    size_t n;
+    memcpy(p, name, strlen(name));
+    send_frame(c, NP_HELLO, p, sizeof p);
+    CHECK(recv_frame(c, 3000, &t, &pl, &n) && t == NP_WELCOME, "WELCOME");
+}
+
+/* JOIN (and CREATE when asked): the frame that ends it (JOINED or ERROR), its payload in frame_buf */
+static uint8_t join(Client *c, const char *lobby, const char *password, size_t *size) {
+    uint8_t verifier[32], p[NP_NAME + 32] = {0}, t, *pl;
+    CHECK(np_verifier(verifier, lobby, password), "verifier");
+    memcpy(p, lobby, strlen(lobby));
+    np_proof(p + NP_NAME, verifier, c->ses.transcript);
+    send_frame(c, NP_JOIN, p, sizeof p);
+    CHECK(recv_frame(c, 3000, &t, &pl, size), "an answer to JOIN");
+    if (t == NP_CREATE_ASK) {
+        memcpy(p + NP_NAME, verifier, 32);
+        send_frame(c, NP_CREATE, p, sizeof p);
+        CHECK(recv_frame(c, 3000, &t, &pl, size), "an answer to CREATE");
+    }
+    if (t == NP_JOINED) c->id = pl[NP_NAME];
+    return t;
+}
+
+static void expect_none(Client *c) {
+    uint8_t t, *pl;
+    size_t n;
+    if (recv_frame(c, 300, &t, &pl, &n)) {
+        fprintf(stderr, "FAIL: an unexpected frame %d\n", t);
+        exit(1);
+    }
+}
+
+static void save(Client *c, uint16_t chunk, const uint8_t *d, size_t n) {
+    uint8_t p[2 + NP_MAX_CHUNK];
+    p[0] = (uint8_t)chunk, p[1] = (uint8_t)(chunk >> 8);
+    memcpy(p + 2, d, n);
+    send_frame(c, NP_SAVE, p, 2 + n);
+}
+
+static int smoke(void) {
+    Client a, b, m, late;
+    uint8_t t, *pl;
+    size_t n;
+    connect_to(&a), hello(&a, "Amber");
+    CHECK(join(&a, "hyrule", "a long secret", &n) == NP_JOINED && a.id == 1 && frame_buf[NP_NAME + 1] == 0, "Amber makes the lobby");
+    connect_to(&b), hello(&b, "Tyler");
+    CHECK(join(&b, "hyrule", "a long secret", &n) == NP_JOINED && b.id == 2 && frame_buf[NP_NAME + 1] == 1, "Tyler joins it");
+    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_PEER_IN && pl[0] == 2 && !memcmp(pl + 1, "Tyler", 5), "Amber hears Tyler");
+    connect_to(&m), hello(&m, "Mallory");
+    CHECK(join(&m, "hyrule", "guess", &n) == NP_ERROR && frame_buf[0] == NP_ERR_PASSWORD, "a wrong password refused");
+
+    NpPose pose;
+    memset(&pose, 0, sizeof pose);
+    pose.tick = 7, pose.pos[0] = 1, pose.pos[1] = 2, pose.pos[2] = 3;
+    send_frame(&b, NP_POSE, &pose, sizeof pose);
+    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_POSE && pl[0] == 2 && n == 1 + sizeof pose && !memcmp(pl + 1, &pose, sizeof pose),
+          "a pose relayed with its sender");
+    expect_none(&b);
+
+    const uint8_t one[4] = {1, 0, 0, 0}, two[4] = {0, 2, 0, 0}, both[4] = {1, 2, 0, 0};
+    save(&a, 5, one, 4);
+    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_SAVE && pl[0] == NP_SERVER_ID && !memcmp(pl + 3, one, 4), "a chunk back");
+    CHECK(recv_frame(&b, 3000, &t, &pl, &n) && t == NP_SAVE && !memcmp(pl + 3, one, 4), "a chunk to the other");
+    save(&b, 5, one, 4);   /* (nothing new: nobody told) */
+    expect_none(&a), expect_none(&b);
+    save(&b, 5, two, 4);
+    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_SAVE && !memcmp(pl + 3, both, 4), "chunks merged");
+    CHECK(recv_frame(&b, 3000, &t, &pl, &n) && t == NP_SAVE && !memcmp(pl + 3, both, 4), "chunks merged, to the sender too");
+
+    connect_to(&late), hello(&late, "Late");
+    CHECK(join(&late, "hyrule", "a long secret", &n) == NP_JOINED && frame_buf[NP_NAME + 1] == 2, "a late joiner");
+    CHECK(recv_frame(&late, 3000, &t, &pl, &n) && t == NP_SAVE && (pl[1] | pl[2] << 8) == 5 && !memcmp(pl + 3, both, 4),
+          "the late joiner gets the save");
+
+    const uint8_t stamp[4] = {1, 2, 3, 4};
+    send_frame(&b, NP_PING, stamp, 4);
+    do CHECK(recv_frame(&b, 3000, &t, &pl, &n), "PONG");
+    while (t == NP_PEER_IN);
+    CHECK(t == NP_PONG && n == 4 && !memcmp(pl, stamp, 4), "PONG's stamp");
+
+    /* a frame tampered with: the server closes */
+    uint8_t buf[2 + NP_SEALED_MAX];
+    const size_t sealed = np_seal(&b.ses.tx, buf, NP_PING, stamp, 4, NULL, 0);
+    buf[4] ^= 1;
+    send_raw(&b, buf, sealed);
+    {
+        int closed = 0;
+        for (long long until = now_ms() + 2000; now_ms() < until && !closed;) {
+            struct pollfd pf = {b.fd, POLLIN, 0};
+            if (poll(&pf, 1, 100) > 0) {
+                char x[256];
+                closed = recv(b.fd, x, sizeof x, 0) <= 0;
+            }
+        }
+        CHECK(closed, "a tampered frame closes the connection");
+    }
+    int out = 0;
+    for (int k = 0; k < 3 && !out; k++) out = recv_frame(&a, 1000, &t, &pl, &n) && t == NP_PEER_OUT && pl[0] == 2;
+    CHECK(out, "the others told Tyler left");
+    printf("ok: key exchange, join with a proof, a wrong password, pose relay, save merge, late join, ping, a tampered frame, leave\n");
+    return 0;
+}
+
+static int peer(const char *lobby, const char *password, int seconds) {
+    Client c;
+    uint8_t t, *pl;
+    size_t n;
+    connect_to(&c), hello(&c, "Tyler (test)");
+    if (join(&c, lobby, password, &n) != NP_JOINED) {
+        printf("refused: %.*s\n", (int)(n > 1 ? n - 1 : 0), (const char *)frame_buf + 1);
+        return 1;
+    }
+    printf("joined '%s' as player %d with %d others\n", lobby, c.id, frame_buf[NP_NAME + 1]);
+    fflush(stdout);
+    long long next = now_ms(), report = now_ms() + 10000, end = now_ms() + seconds * 1000LL;
+    unsigned poses = 0;
+    float at[3] = {0, 0, 0};
+    NpPose me;
+    memset(&me, 0, sizeof me);
+    while (now_ms() < end) {
+        while (recv_frame(&c, 10, &t, &pl, &n)) {
+            if (t == NP_POSE && n == 1 + sizeof(NpPose)) poses++, memcpy(at, pl + 1 + 8, sizeof at);
+            else if (t == NP_PEER_IN) printf("%.*s joined\n", NP_NAME, (const char *)pl + 1);
+            else if (t == NP_PEER_OUT) printf("player %d left\n", pl[0]);
+        }
+        if (now_ms() >= next) next += 1000 / NP_TICK_HZ, me.tick++, send_frame(&c, NP_POSE, &me, sizeof me);
+        if (now_ms() >= report) {
+            report += 10000;
+            printf("poses heard: %u, last at %.1f %.1f %.1f\n", poses, at[0], at[1], at[2]);
+            fflush(stdout);
+        }
+    }
+    send_frame(&c, NP_LEAVE, NULL, 0);
+    printf("done: %u poses heard\n", poses);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+#ifdef _WIN32
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+    if (argc >= 2 && !strcmp(argv[1], "smoke")) {
+        if (argc > 2) host = argv[2];
+        if (argc > 3) port = argv[3];
+        return smoke();
+    }
+    if (argc >= 4 && !strcmp(argv[1], "peer")) {
+        if (argc > 5) host = argv[5];
+        if (argc > 6) port = argv[6];
+        return peer(argv[2], argv[3], argc > 4 ? atoi(argv[4]) : 60);
+    }
+    fprintf(stderr, "usage: %s smoke [host] [port] | peer LOBBY PASSWORD [seconds] [host] [port]\n", argv[0]);
+    return 2;
+}

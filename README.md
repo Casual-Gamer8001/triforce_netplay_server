@@ -28,8 +28,18 @@ lobby closes when its last player leaves.
 [`src/netplay_proto.h`](src/netplay_proto.h) defines the protocol. Triforce keeps an identical copy at
 `host/netplay_proto.h`; change both together and raise `NP_PROTO_VERSION`.
 
-Each frame is a u16 payload length, a u8 type, then the payload, all little-endian. The client says `HELLO` (protocol
-version, player name), then `JOIN` (lobby, password). After that:
+Every connection is encrypted ([`src/netplay_crypto.h`](src/netplay_crypto.h), also shared with Triforce, using the
+vendored [Monocypher](third_party/monocypher), BSD-2 or CC0):
+
+- Both sides first send an X25519 public key (`NP_KEY`, the only frames ever in the clear), giving a fresh key per
+  direction for this connection.
+- Every frame after that is sealed with XChaCha20-Poly1305, its length authenticated too. The nonce is a per-direction
+  frame counter, so a dropped, replayed, reordered or altered frame ends the connection.
+- **The lobby password is never sent.** The client derives a verifier from it (Argon2id, salted by the lobby's name) and
+  proves it knows it with a keyed hash over this connection's handshake, which is useless on any other connection. The
+  verifier itself reaches the server once, encrypted, when the lobby is created (`NP_CREATE`).
+
+After the keys, the client says `HELLO` (player name), then `JOIN` (lobby, proof). After that:
 
 - **`POSE`**: the player's pose, sent every network tick (20 Hz). The server forwards it to the lobby's other players
   with the sender's id in front.
@@ -43,8 +53,9 @@ that send faster than 64 KB/s (with a 192 KB burst) or fall 256 KB behind.
 
 ## Not yet
 
-- **Encryption and a password challenge.** The lobby password currently travels in the clear. Next: an X25519 key
-  exchange bound to the password, then XChaCha20-Poly1305 on every frame.
+- **The server's identity.** Nothing yet proves to the game that it reached the real server. Someone in the middle of the
+  connection cannot join or read a lobby without its password, but could try guesses against a proof they relayed, so
+  a lobby password should not be a guessable word. Planned: an optional server key the game can pin.
 - **Pose over UDP.** Poses are unreliable by nature; TCP adds needless delay once packets are lost.
 - **Per-category merge rules** that match the game's save layout. The chunk-id ranges in `np_merge_rule` are
   placeholders.
@@ -52,8 +63,10 @@ that send faster than 64 KB/s (with a 192 KB burst) or fall 256 KB behind.
 
 ## Test
 
-With a server running on port 27620:
+`cmake --build build` also builds `test-client`, which speaks the same protocol and encryption as the game. With a
+server running on port 27620:
 
 ```sh
-python3 tools/smoke_test.py 127.0.0.1 27620
+./build/test-client smoke                     # every server behaviour, including a tampered frame
+./build/test-client peer LOBBY PASSWORD 60    # a stand-in second player for testing with the game
 ```

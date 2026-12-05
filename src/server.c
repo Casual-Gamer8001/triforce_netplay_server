@@ -1,7 +1,9 @@
 /* Triforce co-op server (draft): lobbies of up to NP_MAX_PLAYERS, each one shared world. It relays and arbitrates, it never
    runs the game. One thread, non-blocking sockets, poll().
 
-   Per connection: HELLO (version, name) -> WELCOME; JOIN (lobby, password) -> JOINED + PEER_IN to the others. Then POSE and
+   Per connection: NP_KEY each way (netplay_crypto.h: every frame after is sealed); HELLO (name) -> WELCOME; JOIN (lobby, proof
+   of its password) -> JOINED + PEER_IN to the others, or CREATE_ASK when there is no such lobby and CREATE (its verifier)
+   makes it. The password itself never reaches the server. Then POSE and
    EVENT are relayed to the lobby's others with the sender's id put in front by the server; SAVE chunks are merged into the
    lobby's copy (np_merge_rule) and the merged chunk goes to the others only when it changed. A late joiner gets every chunk
    the lobby has. Every frame is checked for its size and its state; a connection over its byte rate is closed.
@@ -39,6 +41,7 @@ typedef int Sock;
 #include <string.h>
 
 #include "netplay_proto.h"
+#include "netplay_crypto.h"
 
 #define MAX_CONNS 256
 #define OUT_CAP (256u << 10)           /* a client this far behind is dropped */
@@ -53,7 +56,12 @@ typedef struct {
     uint8_t id;
     char name[NP_NAME + 1];
     char addr[64];
-    uint8_t in[NP_HEADER + NP_MAX_PAYLOAD];
+    uint8_t in[2 + NP_SEALED_MAX];
+    int keyed;                          /* (the exchange done: every frame sealed) */
+    uint8_t secret[32], pub[32];
+    NpSession ses;
+    char pending_lobby[NP_NAME + 1];    /* (a JOIN of a lobby not there yet: CREATE_ASK sent, its proof kept) */
+    uint8_t pending_proof[32];
     size_t in_n;
     uint8_t *out;
     size_t out_n;
@@ -65,7 +73,7 @@ typedef struct {
 typedef struct {
     int used;
     char name[NP_NAME + 1];
-    char password[NP_PASSWORD + 1];
+    uint8_t verifier[32];
     uint8_t *chunk[NP_MAX_CHUNKS];
     uint16_t chunk_n[NP_MAX_CHUNKS];
 } Lobby;
@@ -119,22 +127,20 @@ static int take_text(const uint8_t *p, size_t cap, char *out, int may_be_empty) 
     return n > 0 || may_be_empty;
 }
 
-static int same_secret(const char *a, const char *b) {   /* (every byte looked at whatever matches) */
-    unsigned char d = 0;
-    for (size_t i = 0; i <= NP_PASSWORD; i++) d |= (unsigned char)(a[i] ^ b[i]);
-    return d == 0;
-}
-
 static void send_frame(Conn *c, uint8_t type, const void *a, size_t an, const void *b, size_t bn) {
     const size_t n = an + bn;
     if (c->closing || n > NP_MAX_PAYLOAD) return;
-    if (c->out_n + NP_HEADER + n > OUT_CAP) {
+    if (c->out_n + 2 + NP_SEALED_MAX > OUT_CAP) {
         say("%s (%s): too far behind, dropped", c->name, c->addr);
         c->closing = 2;
         return;
     }
     uint8_t *o = c->out + c->out_n;
-    o[0] = (uint8_t)n, o[1] = (uint8_t)(n >> 8), o[2] = type;
+    if (c->keyed) {
+        c->out_n += np_seal(&c->ses.tx, o, type, a, an, b, bn);
+        return;
+    }
+    o[0] = (uint8_t)n, o[1] = (uint8_t)(n >> 8), o[2] = type;   /* (in the clear: NP_KEY, or an NP_ERROR before it) */
     if (an) memcpy(o + NP_HEADER, a, an);
     if (bn) memcpy(o + NP_HEADER + an, b, bn);
     c->out_n += NP_HEADER + n;
@@ -178,37 +184,12 @@ static void conn_close(Conn *c) {
     leave(c);
     if (c->fd != BAD_SOCK) sock_close(c->fd);
     free(c->out);
+    crypto_wipe(c->secret, sizeof c->secret), crypto_wipe(&c->ses, sizeof c->ses);
     memset(c, 0, sizeof *c);
     c->fd = BAD_SOCK;
 }
 
-static void join(Conn *c, const uint8_t *p, size_t n) {
-    char lname[NP_NAME + 1], pass[NP_PASSWORD + 1];
-    memset(pass, 0, sizeof pass);
-    if (n != NP_NAME + NP_PASSWORD || !take_text(p, NP_NAME, lname, 0) || !take_text(p + NP_NAME, NP_PASSWORD, pass, 1)) {
-        send_error(c, NP_ERR_NAME, "the lobby's name or password is not printable text");
-        return;
-    }
-    int l = -1, free_l = -1;
-    for (int i = 0; i < max_lobbies; i++) {
-        if (lobbies[i].used && !strcmp(lobbies[i].name, lname)) l = i;
-        if (!lobbies[i].used && free_l < 0) free_l = i;
-    }
-    if (l < 0) {
-        if (free_l < 0) {
-            send_error(c, NP_ERR_FULL, "the server has no room for another lobby");
-            return;
-        }
-        l = free_l;
-        lobbies[l].used = 1;
-        snprintf(lobbies[l].name, sizeof lobbies[l].name, "%s", lname);
-        memset(lobbies[l].password, 0, sizeof lobbies[l].password);
-        memcpy(lobbies[l].password, pass, strlen(pass));
-        say("lobby '%s' made by %s", lname, c->name);
-    } else if (!same_secret(lobbies[l].password, pass)) {
-        send_error(c, NP_ERR_PASSWORD, "wrong lobby password");
-        return;
-    }
+static void enter(Conn *c, int l) {   /* (the proof good: in the lobby, its others told) */
     uint32_t taken = 0;
     for (int i = 0; i < MAX_CONNS; i++)
         if (conns[i].state == 3 && conns[i].lobby == l) taken |= 1u << conns[i].id;
@@ -219,11 +200,11 @@ static void join(Conn *c, const uint8_t *p, size_t n) {
         send_error(c, NP_ERR_FULL, "the lobby is full");
         return;
     }
-    c->lobby = l, c->id = (uint8_t)id, c->state = 3;
+    c->lobby = l, c->id = (uint8_t)id, c->state = 3, c->pending_lobby[0] = 0;
     /* JOINED: the lobby, the id, and the others */
     uint8_t buf[NP_NAME + 2 + NP_MAX_PLAYERS * (1 + NP_NAME)];
     memset(buf, 0, sizeof buf);
-    memcpy(buf, lname, strlen(lname));
+    memcpy(buf, lobbies[l].name, strlen(lobbies[l].name));
     buf[NP_NAME] = c->id;
     size_t at = NP_NAME + 2;
     uint8_t count = 0;
@@ -244,7 +225,97 @@ static void join(Conn *c, const uint8_t *p, size_t n) {
             uint8_t head[3] = {NP_SERVER_ID, (uint8_t)k, (uint8_t)(k >> 8)};
             send_frame(c, NP_SAVE, head, 3, lobbies[l].chunk[k], lobbies[l].chunk_n[k]);
         }
-    say("%s joined lobby '%s' as player %d (%d in it)", c->name, lname, id, lobby_count(l));
+    say("%s joined lobby '%s' as player %d (%d in it)", c->name, lobbies[l].name, id, lobby_count(l));
+}
+
+static int lobby_find(const char *name) {
+    for (int i = 0; i < max_lobbies; i++)
+        if (lobbies[i].used && !strcmp(lobbies[i].name, name)) return i;
+    return -1;
+}
+
+static int proof_good(const Conn *c, const uint8_t verifier[32], const uint8_t proof[32]) {
+    uint8_t want[32];
+    np_proof(want, verifier, c->ses.transcript);
+    const int good = !crypto_verify32(want, proof);
+    crypto_wipe(want, sizeof want);
+    return good;
+}
+
+/* JOIN: the lobby's name and the proof of its password. No such lobby: CREATE_ASK, the proof kept for CREATE */
+static void join(Conn *c, const uint8_t *p, size_t n) {
+    char lname[NP_NAME + 1];
+    if (n != NP_NAME + 32 || !take_text(p, NP_NAME, lname, 0)) {
+        send_error(c, NP_ERR_NAME, "the lobby's name is not printable text");
+        return;
+    }
+    const int l = lobby_find(lname);
+    if (l >= 0) {
+        if (proof_good(c, lobbies[l].verifier, p + NP_NAME)) enter(c, l);
+        else send_error(c, NP_ERR_PASSWORD, "wrong lobby password");
+        return;
+    }
+    snprintf(c->pending_lobby, sizeof c->pending_lobby, "%s", lname);
+    memcpy(c->pending_proof, p + NP_NAME, 32);
+    uint8_t ask[NP_NAME];
+    memset(ask, 0, sizeof ask), memcpy(ask, lname, strlen(lname));
+    send_frame(c, NP_CREATE_ASK, ask, sizeof ask, NULL, 0);
+}
+
+/* CREATE: the verifier of the lobby JOIN asked for, which the JOIN's proof must match. Made in between: joined as JOIN would */
+static void create(Conn *c, const uint8_t *p, size_t n) {
+    char lname[NP_NAME + 1];
+    if (n != NP_NAME + 32 || !c->pending_lobby[0] || !take_text(p, NP_NAME, lname, 0) || strcmp(lname, c->pending_lobby)) {
+        send_error(c, NP_ERR_ORDER, "CREATE only the lobby a JOIN asked for");
+        return;
+    }
+    int l = lobby_find(lname);
+    if (l >= 0) {
+        if (proof_good(c, lobbies[l].verifier, c->pending_proof)) enter(c, l);
+        else send_error(c, NP_ERR_PASSWORD, "wrong lobby password");
+        return;
+    }
+    if (!proof_good(c, p + NP_NAME, c->pending_proof)) {
+        send_error(c, NP_ERR_BAD, "the lobby's verifier does not match the JOIN's proof");
+        return;
+    }
+    for (int i = 0; i < max_lobbies && l < 0; i++)
+        if (!lobbies[i].used) l = i;
+    if (l < 0) {
+        send_error(c, NP_ERR_FULL, "the server has no room for another lobby");
+        return;
+    }
+    lobbies[l].used = 1;
+    snprintf(lobbies[l].name, sizeof lobbies[l].name, "%s", lname);
+    memcpy(lobbies[l].verifier, p + NP_NAME, 32);
+    say("lobby '%s' made by %s", lname, c->name);
+    enter(c, l);
+}
+
+/* NP_KEY: the version and the client's public key; ours back, then the session */
+static void key_exchange(Conn *c, const uint8_t *p, size_t n) {
+    if (n != 2 + 32) {
+        send_error(c, NP_ERR_BAD, "a key frame of a wrong size");
+        return;
+    }
+    const unsigned v = p[0] | p[1] << 8;
+    if (v != NP_PROTO_VERSION) {
+        char t[96];
+        snprintf(t, sizeof t, "this server speaks version %d, the game %u: update one of them", NP_PROTO_VERSION, v);
+        send_error(c, NP_ERR_VERSION, t);
+        return;
+    }
+    if (!np_keypair(c->secret, c->pub)) {
+        send_error(c, NP_ERR_BAD, "the server has no random numbers");
+        return;
+    }
+    send_frame(c, NP_KEY, c->pub, 32, NULL, 0);
+    if (!np_session(&c->ses, c->secret, c->pub, p + 2, 0)) {
+        c->closing = 1;
+        return;
+    }
+    crypto_wipe(c->secret, sizeof c->secret);
+    c->keyed = 1;
 }
 
 static void save_chunk(Conn *c, const uint8_t *p, size_t n) {
@@ -290,18 +361,11 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
             send_error(c, NP_ERR_ORDER, "HELLO first");
             return;
         }
-        if (n != 2 + NP_NAME) {
+        if (n != NP_NAME) {
             send_error(c, NP_ERR_BAD, "a HELLO of a wrong size");
             return;
         }
-        const unsigned v = p[0] | p[1] << 8;
-        if (v != NP_PROTO_VERSION) {
-            char t[96];
-            snprintf(t, sizeof t, "this server speaks version %d, the game %u: update one of them", NP_PROTO_VERSION, v);
-            send_error(c, NP_ERR_VERSION, t);
-            return;
-        }
-        if (!take_text(p + 2, NP_NAME, c->name, 0)) {
+        if (!take_text(p, NP_NAME, c->name, 0)) {
             send_error(c, NP_ERR_NAME, "the player's name is not printable text");
             return;
         }
@@ -318,6 +382,7 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
         if (c->state == 3) leave(c);
         join(c, p, n);
         return;
+    case NP_CREATE: create(c, p, n); return;
     case NP_LEAVE: leave(c); return;
     default: break;
     }
@@ -362,15 +427,33 @@ static void on_readable(Conn *c) {
         }
         c->in_n += (size_t)r;
         size_t at = 0;
-        while (c->in_n - at >= NP_HEADER && !c->closing) {
+        while (c->in_n - at >= 2 && !c->closing) {
             const size_t n = c->in[at] | (size_t)c->in[at + 1] << 8;
-            if (n > NP_MAX_PAYLOAD) {
+            if (!c->keyed) {   /* (in the clear: NP_KEY alone) */
+                if (c->in_n - at < NP_HEADER) break;
+                if (c->in[at + 2] != NP_KEY || n != 2 + 32) {
+                    send_error(c, NP_ERR_ORDER, "the key exchange first (an older game, or not Triforce)");
+                    return;
+                }
+                if (c->in_n - at < NP_HEADER + n) break;
+                key_exchange(c, c->in + at + NP_HEADER, n);
+                at += NP_HEADER + n;
+                continue;
+            }
+            if (n > NP_SEALED_MAX) {
                 send_error(c, NP_ERR_BAD, "a frame too large");
                 return;
             }
-            if (c->in_n - at < NP_HEADER + n) break;
-            on_frame(c, c->in[at + 2], c->in + at + NP_HEADER, n);
-            at += NP_HEADER + n;
+            if (c->in_n - at < 2 + n) break;
+            uint8_t type, *payload;
+            size_t size;
+            if (!np_open(&c->ses.rx, c->in + at, c->in + at + 2, n, &type, &payload, &size)) {
+                say("%s (%s): a frame that does not open (forged, replayed or out of order): closed", c->name[0] ? c->name : "?", c->addr);
+                c->closing = 2;
+                return;
+            }
+            on_frame(c, type, payload, size);
+            at += 2 + n;
         }
         memmove(c->in, c->in + at, c->in_n - at);
         c->in_n -= at;
@@ -468,7 +551,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     say("Triforce co-op server (protocol %d) on port %d, up to %d lobbies of %d", NP_PROTO_VERSION, port, max_lobbies, NP_MAX_PLAYERS);
-    say("draft: no encryption yet; the lobby password travels in the clear");
+    say("every connection encrypted (X25519, XChaCha20-Poly1305); lobby passwords never sent");
     struct pollfd fds[MAX_CONNS + 1];
     for (;;) {
         int n = 0, who[MAX_CONNS + 1];
