@@ -12,7 +12,7 @@
 
 #include <stdint.h>
 
-#define NP_PROTO_VERSION 3
+#define NP_PROTO_VERSION 4
 #define NP_DEFAULT_PORT 27620
 #define NP_MAX_PAYLOAD 4096
 #define NP_HEADER 3
@@ -43,6 +43,9 @@ enum {
                          to the players in the sender's scene. The latest only matters */
     NP_EVENT = 17,    /* c->s: u16 kind, data; s->c: u8 sender, u16 kind, data. Batched by the client at its tick */
     NP_SAVE = 18,     /* c->s: u16 chunk, data; s->c: u8 sender (NP_SERVER_ID: the lobby's merged copy), u16 chunk, data */
+    NP_ANIM = 19,     /* c->s: what drives the player's animation (the game's netplay_anim.h: AS commands and blackboard, the
+                         changes, or all of it when someone new shares the scene); s->c: u8 sender, the same. Relayed as poses
+                         are: only within the sender's scene */
 };
 
 enum { NP_ERR_VERSION = 1, NP_ERR_PASSWORD, NP_ERR_FULL, NP_ERR_BAD, NP_ERR_RATE, NP_ERR_NAME, NP_ERR_ORDER };

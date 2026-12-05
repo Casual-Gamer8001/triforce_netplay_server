@@ -423,6 +423,13 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
                 if (conns[i].state == 3 && conns[i].lobby == c->lobby && &conns[i] != c && conns[i].scene == c->scene)
                     send_frame(&conns[i], NP_POSE, &c->id, 1, p, n);
         return;
+    case NP_ANIM:   /* (as poses: to those in its scene alone) */
+        if (n < 8 || n > NP_MAX_PAYLOAD - 1) send_error(c, NP_ERR_BAD, "an animation of a wrong size");
+        else
+            for (int i = 0; c->scene && i < MAX_CONNS; i++)
+                if (conns[i].state == 3 && conns[i].lobby == c->lobby && &conns[i] != c && conns[i].scene == c->scene)
+                    send_frame(&conns[i], NP_ANIM, &c->id, 1, p, n);
+        return;
     case NP_EVENT:
         if (n < 2 || n > NP_MAX_PAYLOAD - 1) send_error(c, NP_ERR_BAD, "an event of a wrong size");
         else to_lobby(c->lobby, c, NP_EVENT, &c->id, 1, p, n);

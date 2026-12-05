@@ -4,8 +4,9 @@
      test-client peer LOBBY PASSWORD MAP [seconds] [host] [port]   a stand-in player in MAP (the game's map name, as its log
                                                      says): joins, sends a still pose at the tick while anyone shares the map,
                                                      and says what it hears (who joins, its audience, how many poses, where).
-                                                     TEST_CLIENT_FOLLOW=1: its pose is the last one it heard, 1.5 m aside (a
-                                                     puppet that follows the game's own Link) */
+                                                     TEST_CLIENT_FOLLOW=1: its pose is the last one it heard, 1.5 m aside, and
+                                                     the animations it hears are sent back as its own (a puppet that follows
+                                                     and moves as the game's own Link) */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -275,6 +276,7 @@ static int peer(const char *lobby, const char *password, const char *map, int se
     while (now_ms() < end) {
         while (recv_frame(&c, 10, &t, &pl, &n)) {
             if (t == NP_POSE && n == 1 + sizeof(NpPose)) poses++, memcpy(at, pl + 1 + 8, sizeof at), memcpy(&heard, pl + 1, sizeof heard), have_heard = 1;
+            else if (t == NP_ANIM && n > 1 && follow) send_frame(&c, NP_ANIM, pl + 1, n - 1);   /* (theirs, as ours: a puppet that moves as they do) */
             else if (t == NP_AUDIENCE && n == 4) {
                 heard_by = (uint32_t)(pl[0] | pl[1] << 8 | pl[2] << 16 | (uint32_t)pl[3] << 24);
                 printf("audience: %s\n", heard_by ? "someone shares the map" : "nobody in the map: no poses sent");
