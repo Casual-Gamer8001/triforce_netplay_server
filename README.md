@@ -41,8 +41,10 @@ vendored [Monocypher](third_party/monocypher), BSD-2 or CC0):
 
 After the keys, the client says `HELLO` (player name), then `JOIN` (lobby, proof). After that:
 
-- **`POSE`**: the player's pose, sent every network tick (20 Hz). The server forwards it to the lobby's other players
-  with the sender's id in front.
+- **`SCENE`** / **`AUDIENCE`**: each client reports the map it is in (a hash of the map's name, which includes the era;
+  0 on the title or during a load), and the server tells each player which others share that map whenever it changes.
+- **`POSE`**: the player's pose, sent every network tick (20 Hz) only while someone shares the map. The server forwards
+  it, with the sender's id in front, only to the players in the sender's map, so an empty map costs no upload either way.
 - **`EVENT`**: things that happened, batched by the client at its tick, and relayed the same way.
 - **`SAVE`**: save-data chunks. The server merges each chunk into the lobby's copy using a rule chosen by the chunk's id,
   never by the client: OR for flags, maximum for counters, replace for the rest. The merged chunk goes to every player
@@ -68,5 +70,5 @@ server running on port 27620:
 
 ```sh
 ./build/test-client smoke                     # every server behaviour, including a tampered frame
-./build/test-client peer LOBBY PASSWORD 60    # a stand-in second player for testing with the game
+./build/test-client peer LOBBY PASSWORD MAP 60    # a stand-in second player in MAP (the game logs its map's name)
 ```

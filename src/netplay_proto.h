@@ -12,7 +12,7 @@
 
 #include <stdint.h>
 
-#define NP_PROTO_VERSION 2
+#define NP_PROTO_VERSION 3
 #define NP_DEFAULT_PORT 27620
 #define NP_MAX_PAYLOAD 4096
 #define NP_HEADER 3
@@ -37,7 +37,10 @@ enum {
     NP_KEY = 11,      /* in the clear, first: c->s u16 version, public key[32]; s->c public key[32] */
     NP_CREATE_ASK = 12,   /* s->c: lobby[NP_NAME]: no such lobby, make it? */
     NP_CREATE = 13,   /* c->s: lobby[NP_NAME], verifier[32] (the JOIN's proof is checked against it) */
-    NP_POSE = 16,     /* c->s: NpPose; s->c: u8 sender, NpPose. Every tick, the latest only matters */
+    NP_SCENE = 14,    /* c->s: u32 scene (np_scene_id of the map's name; 0 none: the title, a load), when it changes */
+    NP_AUDIENCE = 15, /* s->c: u32 bits of the player ids in your scene (bit 1 << id), when it changes. None: send no poses */
+    NP_POSE = 16,     /* c->s: NpPose; s->c: u8 sender, NpPose. Every tick while the audience is not empty; relayed only
+                         to the players in the sender's scene. The latest only matters */
     NP_EVENT = 17,    /* c->s: u16 kind, data; s->c: u8 sender, u16 kind, data. Batched by the client at its tick */
     NP_SAVE = 18,     /* c->s: u16 chunk, data; s->c: u8 sender (NP_SERVER_ID: the lobby's merged copy), u16 chunk, data */
 };
@@ -56,6 +59,13 @@ typedef struct {
     float frame, speed;
 } NpPose;
 _Static_assert(sizeof(NpPose) == 68, "NpPose is sent as it is: no padding");
+
+/* a scene's id: FNV-1a of the map's name, never 0 (0 is no scene) */
+static inline uint32_t np_scene_id(const char *map) {
+    uint32_t h = 2166136261u;
+    for (; *map; map++) h = (h ^ (uint8_t)*map) * 16777619u;
+    return h ? h : 1;
+}
 
 /* how the server merges a save chunk into the lobby's copy (by the chunk's id: the client does not choose) */
 enum { NP_MERGE_OR = 0, NP_MERGE_MAX_U8, NP_MERGE_REPLACE };

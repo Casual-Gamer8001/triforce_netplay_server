@@ -62,6 +62,7 @@ typedef struct {
     NpSession ses;
     char pending_lobby[NP_NAME + 1];    /* (a JOIN of a lobby not there yet: CREATE_ASK sent, its proof kept) */
     uint8_t pending_proof[32];
+    uint32_t scene, audience;           /* (its scene, 0 none; the audience it was last told) */
     size_t in_n;
     uint8_t *out;
     size_t out_n;
@@ -163,6 +164,23 @@ static int lobby_count(int lobby) {
     return n;
 }
 
+/* every player of the lobby told who shares their scene, when that changed (NP_AUDIENCE) */
+static void audiences(int l) {
+    for (int i = 0; i < MAX_CONNS; i++) {
+        Conn *c = &conns[i];
+        if (c->state != 3 || c->lobby != l) continue;
+        uint32_t mask = 0;
+        for (int k = 0; k < MAX_CONNS && c->scene; k++) {
+            const Conn *o = &conns[k];
+            if (o != c && o->state == 3 && o->lobby == l && o->scene == c->scene) mask |= 1u << o->id;
+        }
+        if (mask == c->audience) continue;
+        c->audience = mask;
+        const uint8_t m[4] = {(uint8_t)mask, (uint8_t)(mask >> 8), (uint8_t)(mask >> 16), (uint8_t)(mask >> 24)};
+        send_frame(c, NP_AUDIENCE, m, 4, NULL, 0);
+    }
+}
+
 static void lobby_free(int l) {
     for (int k = 0; k < NP_MAX_CHUNKS; k++) free(lobbies[l].chunk[k]);
     memset(&lobbies[l], 0, sizeof lobbies[l]);
@@ -171,8 +189,9 @@ static void lobby_free(int l) {
 static void leave(Conn *c) {
     if (c->state != 3) return;
     const int l = c->lobby;
-    c->state = 2;
+    c->state = 2, c->audience = 0;
     to_lobby(l, c, NP_PEER_OUT, &c->id, 1, NULL, 0);
+    audiences(l);
     say("%s left lobby '%s' (%d left)", c->name, lobbies[l].name, lobby_count(l));
     if (!lobby_count(l)) {
         say("lobby '%s' closed", lobbies[l].name);
@@ -225,6 +244,8 @@ static void enter(Conn *c, int l) {   /* (the proof good: in the lobby, its othe
             uint8_t head[3] = {NP_SERVER_ID, (uint8_t)k, (uint8_t)(k >> 8)};
             send_frame(c, NP_SAVE, head, 3, lobbies[l].chunk[k], lobbies[l].chunk_n[k]);
         }
+    c->audience = 0;
+    audiences(l);
     say("%s joined lobby '%s' as player %d (%d in it)", c->name, lobbies[l].name, id, lobby_count(l));
 }
 
@@ -391,9 +412,16 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
         return;
     }
     switch (type) {
-    case NP_POSE:
+    case NP_SCENE:
+        if (n != 4) send_error(c, NP_ERR_BAD, "a scene of a wrong size");
+        else c->scene = (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24), audiences(c->lobby);
+        return;
+    case NP_POSE:   /* (to those in its scene alone: nobody else could see it) */
         if (n != sizeof(NpPose)) send_error(c, NP_ERR_BAD, "a pose of a wrong size");
-        else to_lobby(c->lobby, c, NP_POSE, &c->id, 1, p, n);
+        else
+            for (int i = 0; c->scene && i < MAX_CONNS; i++)
+                if (conns[i].state == 3 && conns[i].lobby == c->lobby && &conns[i] != c && conns[i].scene == c->scene)
+                    send_frame(&conns[i], NP_POSE, &c->id, 1, p, n);
         return;
     case NP_EVENT:
         if (n < 2 || n > NP_MAX_PAYLOAD - 1) send_error(c, NP_ERR_BAD, "an event of a wrong size");

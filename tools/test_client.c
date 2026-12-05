@@ -1,8 +1,9 @@
 /* A test client for the server, speaking the same protocol and encryption as the game (src/netplay_proto.h, netplay_crypto.h).
      test-client smoke [host] [port]                 two players, a wrong password, a pose relayed with its sender, save chunks
                                                      merged (only changes sent), a late joiner, ping, leave
-     test-client peer LOBBY PASSWORD [seconds] [host] [port]   a stand-in player: joins, sends a still pose at the tick, and
-                                                     says what it hears (who joins, how many poses, where they are) */
+     test-client peer LOBBY PASSWORD MAP [seconds] [host] [port]   a stand-in player in MAP (the game's map name, as its log
+                                                     says): joins, sends a still pose at the tick while anyone shares the map,
+                                                     and says what it hears (who joins, its audience, how many poses, where) */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -153,6 +154,18 @@ static void expect_none(Client *c) {
     }
 }
 
+static void scene(Client *c, const char *map) {
+    const uint32_t id = map ? np_scene_id(map) : 0;
+    const uint8_t p[4] = {(uint8_t)id, (uint8_t)(id >> 8), (uint8_t)(id >> 16), (uint8_t)(id >> 24)};
+    send_frame(c, NP_SCENE, p, 4);
+}
+static uint32_t audience(Client *c) {   /* (the next frame must be NP_AUDIENCE) */
+    uint8_t t, *pl;
+    size_t n;
+    CHECK(recv_frame(c, 3000, &t, &pl, &n) && t == NP_AUDIENCE && n == 4, "NP_AUDIENCE");
+    return (uint32_t)(pl[0] | pl[1] << 8 | pl[2] << 16 | (uint32_t)pl[3] << 24);
+}
+
 static void save(Client *c, uint16_t chunk, const uint8_t *d, size_t n) {
     uint8_t p[2 + NP_MAX_CHUNK];
     p[0] = (uint8_t)chunk, p[1] = (uint8_t)(chunk >> 8);
@@ -175,10 +188,22 @@ static int smoke(void) {
     NpPose pose;
     memset(&pose, 0, sizeof pose);
     pose.tick = 7, pose.pos[0] = 1, pose.pos[1] = 2, pose.pos[2] = 3;
+    send_frame(&b, NP_POSE, &pose, sizeof pose);   /* (no scene yet: nobody sees it) */
+    expect_none(&a);
+    scene(&a, "KakarikoVillage");
+    expect_none(&a);   /* (alone there: its audience is still none, nothing to say) */
+    scene(&b, "KakarikoVillage");
+    CHECK(audience(&a) == 1u << 2 && audience(&b) == 1u << 1, "both told they share Kakariko");
     send_frame(&b, NP_POSE, &pose, sizeof pose);
     CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_POSE && pl[0] == 2 && n == 1 + sizeof pose && !memcmp(pl + 1, &pose, sizeof pose),
-          "a pose relayed with its sender");
+          "a pose relayed with its sender, in the same scene");
     expect_none(&b);
+    scene(&b, "Graveyard");
+    CHECK(audience(&a) == 0 && audience(&b) == 0, "both told nobody shares their scene");
+    send_frame(&b, NP_POSE, &pose, sizeof pose);
+    expect_none(&a);
+    scene(&b, "KakarikoVillage");
+    CHECK(audience(&a) == 1u << 2 && audience(&b) == 1u << 1, "together again");
 
     const uint8_t one[4] = {1, 0, 0, 0}, two[4] = {0, 2, 0, 0}, both[4] = {1, 2, 0, 0};
     save(&a, 5, one, 4);
@@ -218,13 +243,14 @@ static int smoke(void) {
         CHECK(closed, "a tampered frame closes the connection");
     }
     int out = 0;
-    for (int k = 0; k < 3 && !out; k++) out = recv_frame(&a, 1000, &t, &pl, &n) && t == NP_PEER_OUT && pl[0] == 2;
+    for (int k = 0; k < 4 && !out; k++) out = recv_frame(&a, 1000, &t, &pl, &n) && t == NP_PEER_OUT && pl[0] == 2;
     CHECK(out, "the others told Tyler left");
-    printf("ok: key exchange, join with a proof, a wrong password, pose relay, save merge, late join, ping, a tampered frame, leave\n");
+    printf("ok: key exchange, join with a proof, a wrong password, scenes and audiences, pose relay by scene, save merge, late join, "
+           "ping, a tampered frame, leave\n");
     return 0;
 }
 
-static int peer(const char *lobby, const char *password, int seconds) {
+static int peer(const char *lobby, const char *password, const char *map, int seconds) {
     Client c;
     uint8_t t, *pl;
     size_t n;
@@ -233,8 +259,10 @@ static int peer(const char *lobby, const char *password, int seconds) {
         printf("refused: %.*s\n", (int)(n > 1 ? n - 1 : 0), (const char *)frame_buf + 1);
         return 1;
     }
-    printf("joined '%s' as player %d with %d others\n", lobby, c.id, frame_buf[NP_NAME + 1]);
+    printf("joined '%s' as player %d with %d others, in %s\n", lobby, c.id, frame_buf[NP_NAME + 1], map);
     fflush(stdout);
+    scene(&c, map);
+    uint32_t heard_by = 0;
     long long next = now_ms(), report = now_ms() + 10000, end = now_ms() + seconds * 1000LL;
     unsigned poses = 0;
     float at[3] = {0, 0, 0};
@@ -243,10 +271,17 @@ static int peer(const char *lobby, const char *password, int seconds) {
     while (now_ms() < end) {
         while (recv_frame(&c, 10, &t, &pl, &n)) {
             if (t == NP_POSE && n == 1 + sizeof(NpPose)) poses++, memcpy(at, pl + 1 + 8, sizeof at);
+            else if (t == NP_AUDIENCE && n == 4) {
+                heard_by = (uint32_t)(pl[0] | pl[1] << 8 | pl[2] << 16 | (uint32_t)pl[3] << 24);
+                printf("audience: %s\n", heard_by ? "someone shares the map" : "nobody in the map: no poses sent");
+            }
             else if (t == NP_PEER_IN) printf("%.*s joined\n", NP_NAME, (const char *)pl + 1);
             else if (t == NP_PEER_OUT) printf("player %d left\n", pl[0]);
         }
-        if (now_ms() >= next) next += 1000 / NP_TICK_HZ, me.tick++, send_frame(&c, NP_POSE, &me, sizeof me);
+        if (now_ms() >= next) {
+            next += 1000 / NP_TICK_HZ;
+            if (heard_by) me.tick++, send_frame(&c, NP_POSE, &me, sizeof me);
+        }
         if (now_ms() >= report) {
             report += 10000;
             printf("poses heard: %u, last at %.1f %.1f %.1f\n", poses, at[0], at[1], at[2]);
@@ -268,11 +303,11 @@ int main(int argc, char **argv) {
         if (argc > 3) port = argv[3];
         return smoke();
     }
-    if (argc >= 4 && !strcmp(argv[1], "peer")) {
-        if (argc > 5) host = argv[5];
-        if (argc > 6) port = argv[6];
-        return peer(argv[2], argv[3], argc > 4 ? atoi(argv[4]) : 60);
+    if (argc >= 5 && !strcmp(argv[1], "peer")) {
+        if (argc > 6) host = argv[6];
+        if (argc > 7) port = argv[7];
+        return peer(argv[2], argv[3], argv[4], argc > 5 ? atoi(argv[5]) : 60);
     }
-    fprintf(stderr, "usage: %s smoke [host] [port] | peer LOBBY PASSWORD [seconds] [host] [port]\n", argv[0]);
+    fprintf(stderr, "usage: %s smoke [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port]\n", argv[0]);
     return 2;
 }
