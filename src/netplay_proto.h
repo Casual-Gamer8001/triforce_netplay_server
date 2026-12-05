@@ -71,6 +71,7 @@ typedef struct {
     uint8_t sections;
 } NpAppear;
 #define NP_APPEAR_MAX 1024
+enum { NP_APPEAR_GEAR = 1 };   /* (a section: u8 count, then {u8 the game's equip slot kind, u8 length, the actor's name} each) */
 
 /* a rotation's rows as a quaternion, and back */
 static inline void np_quat_of(const float m[9], float q[4]) {
