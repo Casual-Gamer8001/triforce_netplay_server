@@ -63,6 +63,8 @@ typedef struct {
     char pending_lobby[NP_NAME + 1];    /* (a JOIN of a lobby not there yet: CREATE_ASK sent, its proof kept) */
     uint8_t pending_proof[32];
     uint32_t scene, audience;           /* (its scene, 0 none; the audience it was last told) */
+    uint8_t appear[NP_APPEAR_MAX];      /* (its look as it last sent it: given to whoever joins) */
+    size_t appear_n;
     size_t in_n;
     uint8_t *out;
     size_t out_n;
@@ -239,6 +241,10 @@ static void enter(Conn *c, int l) {   /* (the proof good: in the lobby, its othe
     buf[NP_NAME + 1] = count;
     send_frame(c, NP_JOINED, buf, at, NULL, 0);
     to_lobby(l, c, NP_PEER_IN, me, sizeof me, NULL, 0);
+    for (int i = 0; i < MAX_CONNS; i++)   /* (how everyone in the lobby looks) */
+        if (&conns[i] != c && conns[i].state == 3 && conns[i].lobby == l && conns[i].appear_n)
+            send_frame(c, NP_APPEAR, &conns[i].id, 1, conns[i].appear, conns[i].appear_n);
+    if (c->appear_n) to_lobby(l, c, NP_APPEAR, &c->id, 1, c->appear, c->appear_n);   /* (ours, sent before we were in) */
     for (int k = 0; k < NP_MAX_CHUNKS; k++)   /* (a late joiner: the lobby's whole save so far) */
         if (lobbies[l].chunk[k]) {
             uint8_t head[3] = {NP_SERVER_ID, (uint8_t)k, (uint8_t)(k >> 8)};
@@ -403,6 +409,14 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
         if (c->state == 3) leave(c);
         join(c, p, n);
         return;
+    case NP_APPEAR:   /* (kept; to the whole lobby when in one) */
+        if (n < sizeof(NpAppear) || n > NP_APPEAR_MAX) {
+            send_error(c, NP_ERR_BAD, "an appearance of a wrong size");
+            return;
+        }
+        memcpy(c->appear, p, n), c->appear_n = n;
+        if (c->state == 3) to_lobby(c->lobby, c, NP_APPEAR, &c->id, 1, p, n);
+        return;
     case NP_CREATE: create(c, p, n); return;
     case NP_LEAVE: leave(c); return;
     default: break;
@@ -416,19 +430,12 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
         if (n != 4) send_error(c, NP_ERR_BAD, "a scene of a wrong size");
         else c->scene = (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24), audiences(c->lobby);
         return;
-    case NP_POSE:   /* (to those in its scene alone: nobody else could see it) */
-        if (n != sizeof(NpPose)) send_error(c, NP_ERR_BAD, "a pose of a wrong size");
+    case NP_MOTION:   /* (to those in its scene alone: nobody else could see it) */
+        if (n < sizeof(NpMotion) || n > NP_MAX_PAYLOAD - 1) send_error(c, NP_ERR_BAD, "a motion of a wrong size");
         else
             for (int i = 0; c->scene && i < MAX_CONNS; i++)
                 if (conns[i].state == 3 && conns[i].lobby == c->lobby && &conns[i] != c && conns[i].scene == c->scene)
-                    send_frame(&conns[i], NP_POSE, &c->id, 1, p, n);
-        return;
-    case NP_ANIM:   /* (as poses: to those in its scene alone) */
-        if (n < 8 || n > NP_MAX_PAYLOAD - 1) send_error(c, NP_ERR_BAD, "an animation of a wrong size");
-        else
-            for (int i = 0; c->scene && i < MAX_CONNS; i++)
-                if (conns[i].state == 3 && conns[i].lobby == c->lobby && &conns[i] != c && conns[i].scene == c->scene)
-                    send_frame(&conns[i], NP_ANIM, &c->id, 1, p, n);
+                    send_frame(&conns[i], NP_MOTION, &c->id, 1, p, n);
         return;
     case NP_EVENT:
         if (n < 2 || n > NP_MAX_PAYLOAD - 1) send_error(c, NP_ERR_BAD, "an event of a wrong size");

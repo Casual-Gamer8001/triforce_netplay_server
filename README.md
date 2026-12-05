@@ -43,8 +43,13 @@ After the keys, the client says `HELLO` (player name), then `JOIN` (lobby, proof
 
 - **`SCENE`** / **`AUDIENCE`**: each client reports the map it is in (a hash of the map's name, which includes the era;
   0 on the title or during a load), and the server tells each player which others share that map whenever it changes.
-- **`POSE`**: the player's pose, sent every network tick (20 Hz) only while someone shares the map. The server forwards
-  it, with the sender's id in front, only to the players in the sender's map, so an empty map costs no upload either way.
+- **`MOTION`**: where the player is (position, rotation) and what changed in their animation (the commands of Link's
+  animation graph and the values that drive it), each network tick (20 Hz), only while someone shares the map. The
+  server forwards it, with the sender's id in front, only to the players in the sender's map, so an empty map costs no
+  upload either way. Nothing else is in it.
+- **`APPEAR`**: how the player looks (body type now; gear and colours to come), sent only when it changes and on
+  joining. The server keeps each player's latest, relays it to the whole lobby whatever the map, and gives every one to
+  a player who joins.
 - **`EVENT`**: things that happened, batched by the client at its tick, and relayed the same way.
 - **`SAVE`**: save-data chunks. The server merges each chunk into the lobby's copy using a rule chosen by the chunk's id,
   never by the client: OR for flags, maximum for counters, replace for the rest. The merged chunk goes to every player

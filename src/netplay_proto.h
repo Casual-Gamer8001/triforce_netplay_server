@@ -6,13 +6,17 @@
    (netplay_crypto.h: u16 length, then the type and payload encrypted, then the MAC). The server stamps who sent what (its
    relays start with the sender's id): a client never names its sender.
 
-   Not yet: pose over UDP, the server's own identity (netplay_crypto.h). */
+   Two kinds of player data: NP_MOTION each tick (where they are and how they move, nothing else) and NP_APPEAR when
+   their look changes (kept by the server for everyone who joins).
+
+   Not yet: motion over UDP, the server's own identity (netplay_crypto.h). */
 #ifndef NETPLAY_PROTO_H
 #define NETPLAY_PROTO_H
 
+#include <math.h>
 #include <stdint.h>
 
-#define NP_PROTO_VERSION 4
+#define NP_PROTO_VERSION 5
 #define NP_DEFAULT_PORT 27620
 #define NP_MAX_PAYLOAD 4096
 #define NP_HEADER 3
@@ -39,29 +43,50 @@ enum {
     NP_CREATE = 13,   /* c->s: lobby[NP_NAME], verifier[32] (the JOIN's proof is checked against it) */
     NP_SCENE = 14,    /* c->s: u32 scene (np_scene_id of the map's name; 0 none: the title, a load), when it changes */
     NP_AUDIENCE = 15, /* s->c: u32 bits of the player ids in your scene (bit 1 << id), when it changes. None: send no poses */
-    NP_POSE = 16,     /* c->s: NpPose; s->c: u8 sender, NpPose. Every tick while the audience is not empty; relayed only
-                         to the players in the sender's scene. The latest only matters */
+    NP_MOTION = 16,   /* c->s: NpMotion, then what changed in the animation (the game's netplay_anim.h), nothing when
+                         nothing did; s->c: u8 sender, the same. Every network tick while the audience is not empty; relayed
+                         only within the sender's scene. Where the player is and how they move: nothing else */
     NP_EVENT = 17,    /* c->s: u16 kind, data; s->c: u8 sender, u16 kind, data. Batched by the client at its tick */
     NP_SAVE = 18,     /* c->s: u16 chunk, data; s->c: u8 sender (NP_SERVER_ID: the lobby's merged copy), u16 chunk, data */
-    NP_ANIM = 19,     /* c->s: what drives the player's animation (the game's netplay_anim.h: AS commands and blackboard, the
-                         changes, or all of it when someone new shares the scene); s->c: u8 sender, the same. Relayed as poses
-                         are: only within the sender's scene */
+    NP_APPEAR = 20,   /* c->s: NpAppear, then its sections; s->c: u8 sender, the same. How the player looks (body, hero, gear,
+                         colours): sent when it changes and on joining; the server keeps each player's last and gives every
+                         one to whoever joins, and relays it to the whole lobby (not by scene: everyone keeps it) */
 };
 
 enum { NP_ERR_VERSION = 1, NP_ERR_PASSWORD, NP_ERR_FULL, NP_ERR_BAD, NP_ERR_RATE, NP_ERR_NAME, NP_ERR_ORDER };
 
-/* the pose, each tick (draft: where Link is and how he faces; the animation's id, frame and speed come next) */
+/* where a player is, each tick (the animation's changes follow it in the same frame) */
 typedef struct {
     uint32_t tick;
-    uint16_t scene;   /* (0 unknown yet) */
-    uint8_t age;      /* 0 adult, 1 child */
-    uint8_t flags;
     float pos[3];
-    float rot[9];     /* his rotation, by rows */
-    uint32_t anim;    /* (reserved: the clip's name hash) */
-    float frame, speed;
-} NpPose;
-_Static_assert(sizeof(NpPose) == 68, "NpPose is sent as it is: no padding");
+    float rot[4];   /* (a quaternion: x, y, z, w) */
+} NpMotion;
+_Static_assert(sizeof(NpMotion) == 32, "NpMotion is sent as it is: no padding");
+
+/* how a player looks; sections may follow (gear, colours: kinds to come), each u8 kind, u16 length, data */
+typedef struct {
+    uint8_t version;   /* (1) */
+    uint8_t age;       /* 0 adult, 1 child */
+    uint8_t hero;      /* 0 Link (1 Linkle, a mod) */
+    uint8_t sections;
+} NpAppear;
+#define NP_APPEAR_MAX 1024
+
+/* a rotation's rows as a quaternion, and back */
+static inline void np_quat_of(const float m[9], float q[4]) {
+    const float t = m[0] + m[4] + m[8];
+    float s;
+    if (t > 0) s = 0.5f / sqrtf(t + 1.0f), q[3] = 0.25f / s, q[0] = (m[7] - m[5]) * s, q[1] = (m[2] - m[6]) * s, q[2] = (m[3] - m[1]) * s;
+    else if (m[0] > m[4] && m[0] > m[8]) s = 2.0f * sqrtf(1.0f + m[0] - m[4] - m[8]), q[3] = (m[7] - m[5]) / s, q[0] = 0.25f * s, q[1] = (m[1] + m[3]) / s, q[2] = (m[2] + m[6]) / s;
+    else if (m[4] > m[8]) s = 2.0f * sqrtf(1.0f + m[4] - m[0] - m[8]), q[3] = (m[2] - m[6]) / s, q[0] = (m[1] + m[3]) / s, q[1] = 0.25f * s, q[2] = (m[5] + m[7]) / s;
+    else s = 2.0f * sqrtf(1.0f + m[8] - m[0] - m[4]), q[3] = (m[3] - m[1]) / s, q[0] = (m[2] + m[6]) / s, q[1] = (m[5] + m[7]) / s, q[2] = 0.25f * s;
+}
+static inline void np_rows_of(const float q[4], float m[9]) {
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    m[0] = 1 - 2 * (y * y + z * z), m[1] = 2 * (x * y - z * w), m[2] = 2 * (x * z + y * w);
+    m[3] = 2 * (x * y + z * w), m[4] = 1 - 2 * (x * x + z * z), m[5] = 2 * (y * z - x * w);
+    m[6] = 2 * (x * z - y * w), m[7] = 2 * (y * z + x * w), m[8] = 1 - 2 * (x * x + y * y);
+}
 
 /* a scene's id: FNV-1a of the map's name, never 0 (0 is no scene) */
 static inline uint32_t np_scene_id(const char *map) {

@@ -188,25 +188,30 @@ static int smoke(void) {
     connect_to(&m), hello(&m, "Mallory");
     CHECK(join(&m, "hyrule", "guess", &n) == NP_ERROR && frame_buf[0] == NP_ERR_PASSWORD, "a wrong password refused");
 
-    NpPose pose;
+    NpMotion pose;
     memset(&pose, 0, sizeof pose);
-    pose.tick = 7, pose.pos[0] = 1, pose.pos[1] = 2, pose.pos[2] = 3;
-    send_frame(&b, NP_POSE, &pose, sizeof pose);   /* (no scene yet: nobody sees it) */
+    pose.tick = 7, pose.pos[0] = 1, pose.pos[1] = 2, pose.pos[2] = 3, pose.rot[3] = 1;
+    send_frame(&b, NP_MOTION, &pose, sizeof pose);   /* (no scene yet: nobody sees it) */
     expect_none(&a);
     scene(&a, "KakarikoVillage");
     expect_none(&a);   /* (alone there: its audience is still none, nothing to say) */
     scene(&b, "KakarikoVillage");
     CHECK(audience(&a) == 1u << 2 && audience(&b) == 1u << 1, "both told they share Kakariko");
-    send_frame(&b, NP_POSE, &pose, sizeof pose);
-    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_POSE && pl[0] == 2 && n == 1 + sizeof pose && !memcmp(pl + 1, &pose, sizeof pose),
-          "a pose relayed with its sender, in the same scene");
+    send_frame(&b, NP_MOTION, &pose, sizeof pose);
+    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_MOTION && pl[0] == 2 && n == 1 + sizeof pose && !memcmp(pl + 1, &pose, sizeof pose),
+          "a motion relayed with its sender, in the same scene");
     expect_none(&b);
     scene(&b, "Graveyard");
     CHECK(audience(&a) == 0 && audience(&b) == 0, "both told nobody shares their scene");
-    send_frame(&b, NP_POSE, &pose, sizeof pose);
+    send_frame(&b, NP_MOTION, &pose, sizeof pose);
     expect_none(&a);
     scene(&b, "KakarikoVillage");
     CHECK(audience(&a) == 1u << 2 && audience(&b) == 1u << 1, "together again");
+
+    const NpAppear child = {1, 1, 0, 0};   /* (an appearance: to everyone in the lobby whatever their scene, kept for joiners) */
+    send_frame(&b, NP_APPEAR, &child, sizeof child);
+    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_APPEAR && pl[0] == 2 && n == 1 + sizeof child && pl[2] == 1, "an appearance relayed");
+    expect_none(&b);
 
     const uint8_t one[4] = {1, 0, 0, 0}, two[4] = {0, 2, 0, 0}, both[4] = {1, 2, 0, 0};
     save(&a, 5, one, 4);
@@ -220,6 +225,7 @@ static int smoke(void) {
 
     connect_to(&late), hello(&late, "Late");
     CHECK(join(&late, "hyrule", "a long secret", &n) == NP_JOINED && frame_buf[NP_NAME + 1] == 2, "a late joiner");
+    CHECK(recv_frame(&late, 3000, &t, &pl, &n) && t == NP_APPEAR && pl[0] == 2 && pl[2] == 1, "the late joiner gets the kept appearance");
     CHECK(recv_frame(&late, 3000, &t, &pl, &n) && t == NP_SAVE && (pl[1] | pl[2] << 8) == 5 && !memcmp(pl + 3, both, 4),
           "the late joiner gets the save");
 
@@ -248,8 +254,8 @@ static int smoke(void) {
     int out = 0;
     for (int k = 0; k < 4 && !out; k++) out = recv_frame(&a, 1000, &t, &pl, &n) && t == NP_PEER_OUT && pl[0] == 2;
     CHECK(out, "the others told Tyler left");
-    printf("ok: key exchange, join with a proof, a wrong password, scenes and audiences, pose relay by scene, save merge, late join, "
-           "ping, a tampered frame, leave\n");
+    printf("ok: key exchange, join with a proof, a wrong password, scenes and audiences, motion relay by scene, appearances kept and "
+           "relayed, save merge, late join, ping, a tampered frame, leave\n");
     return 0;
 }
 
@@ -269,14 +275,22 @@ static int peer(const char *lobby, const char *password, const char *map, int se
     long long next = now_ms(), report = now_ms() + 10000, end = now_ms() + seconds * 1000LL;
     unsigned poses = 0;
     float at[3] = {0, 0, 0};
-    NpPose me, heard;
+    NpMotion me;
     memset(&me, 0, sizeof me);
-    int have_heard = 0;
+    me.rot[3] = 1;
     const int follow = getenv("TEST_CLIENT_FOLLOW") && atoi(getenv("TEST_CLIENT_FOLLOW")) == 1;
     while (now_ms() < end) {
         while (recv_frame(&c, 10, &t, &pl, &n)) {
-            if (t == NP_POSE && n == 1 + sizeof(NpPose)) poses++, memcpy(at, pl + 1 + 8, sizeof at), memcpy(&heard, pl + 1, sizeof heard), have_heard = 1;
-            else if (t == NP_ANIM && n > 1 && follow) send_frame(&c, NP_ANIM, pl + 1, n - 1);   /* (theirs, as ours: a puppet that moves as they do) */
+            if (t == NP_MOTION && n >= 1 + sizeof(NpMotion)) {
+                poses++, memcpy(at, pl + 1 + 4, sizeof at);
+                if (follow && heard_by) {   /* (theirs as ours, 1.5 m aside: a puppet that moves as they do) */
+                    uint8_t back[NP_MAX_PAYLOAD];
+                    memcpy(back, pl + 1, n - 1);
+                    float x;
+                    memcpy(&x, back + 4, 4), x += 1.5f, memcpy(back + 4, &x, 4);
+                    send_frame(&c, NP_MOTION, back, n - 1);
+                }
+            } else if (t == NP_APPEAR && n > 1 && follow) send_frame(&c, NP_APPEAR, pl + 1, n - 1);   /* (and looks as they do) */
             else if (t == NP_AUDIENCE && n == 4) {
                 heard_by = (uint32_t)(pl[0] | pl[1] << 8 | pl[2] << 16 | (uint32_t)pl[3] << 24);
                 printf("audience: %s\n", heard_by ? "someone shares the map" : "nobody in the map: no poses sent");
@@ -286,11 +300,7 @@ static int peer(const char *lobby, const char *password, const char *map, int se
         }
         if (now_ms() >= next) {
             next += 1000 / NP_TICK_HZ;
-            if (follow && have_heard) {
-                const uint32_t tick = me.tick;
-                me = heard, me.tick = tick, me.pos[0] += 1.5f;
-            }
-            if (heard_by) me.tick++, send_frame(&c, NP_POSE, &me, sizeof me);
+            if (heard_by && !follow) me.tick++, send_frame(&c, NP_MOTION, &me, sizeof me);
         }
         if (now_ms() >= report) {
             report += 10000;
