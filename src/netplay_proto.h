@@ -16,7 +16,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#define NP_PROTO_VERSION 5
+#define NP_PROTO_VERSION 6
 #define NP_DEFAULT_PORT 27620
 #define NP_MAX_PAYLOAD 4096
 #define NP_HEADER 3
@@ -46,12 +46,26 @@ enum {
     NP_MOTION = 16,   /* c->s: NpMotion, then what changed in the animation (the game's netplay_anim.h), nothing when
                          nothing did; s->c: u8 sender, the same. Every network tick while the audience is not empty; relayed
                          only within the sender's scene. Where the player is and how they move: nothing else */
-    NP_EVENT = 17,    /* c->s: u16 kind, data; s->c: u8 sender, u16 kind, data. Batched by the client at its tick */
+    NP_EVENT = 17,    /* c->s: u16 kind (NP_EV_*), data; s->c: u8 sender, u16 kind, data. Relayed to the lobby's others, or
+                         as its kind says */
     NP_SAVE = 18,     /* c->s: u16 chunk, data; s->c: u8 sender (NP_SERVER_ID: the lobby's merged copy), u16 chunk, data */
     NP_APPEAR = 20,   /* c->s: NpAppear, then its sections; s->c: u8 sender, the same. How the player looks (body, hero, gear,
                          colours): sent when it changes and on joining; the server keeps each player's last and gives every
                          one to whoever joins, and relays it to the whole lobby (not by scene: everyone keeps it) */
 };
+
+/* events' kinds */
+enum {
+    NP_EV_FLAG = 1,   /* a one-off flag (a cutscene's or a trigger's, which the game lowers again at once): NpFlagEvent; relayed
+                         only to those in the sender's scene, the scene its own; set once there and never sent on again */
+};
+typedef struct {
+    uint32_t scene;   /* (np_scene_id: the sender's, when it rose) */
+    uint8_t key;      /* 0 a Bool (value: its name's hash), 1 a Bool64bitKey */
+    uint8_t pad[3];
+    uint64_t value;
+} NpFlagEvent;
+_Static_assert(sizeof(NpFlagEvent) == 16, "NpFlagEvent is sent as it is: no padding");
 
 enum { NP_ERR_VERSION = 1, NP_ERR_PASSWORD, NP_ERR_FULL, NP_ERR_BAD, NP_ERR_RATE, NP_ERR_NAME, NP_ERR_ORDER };
 

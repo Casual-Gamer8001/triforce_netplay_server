@@ -439,7 +439,17 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
         return;
     case NP_EVENT:
         if (n < 2 || n > NP_MAX_PAYLOAD - 1) send_error(c, NP_ERR_BAD, "an event of a wrong size");
-        else to_lobby(c->lobby, c, NP_EVENT, &c->id, 1, p, n);
+        else if ((p[0] | p[1] << 8) == NP_EV_FLAG) {   /* (to the sender's scene alone, and only of that scene) */
+            NpFlagEvent e;
+            if (n != 2 + sizeof e) {
+                send_error(c, NP_ERR_BAD, "a flag event of a wrong size");
+                return;
+            }
+            memcpy(&e, p + 2, sizeof e);
+            for (int i = 0; c->scene && e.scene == c->scene && i < MAX_CONNS; i++)
+                if (conns[i].state == 3 && conns[i].lobby == c->lobby && &conns[i] != c && conns[i].scene == c->scene)
+                    send_frame(&conns[i], NP_EVENT, &c->id, 1, p, n);
+        } else to_lobby(c->lobby, c, NP_EVENT, &c->id, 1, p, n);
         return;
     case NP_SAVE: save_chunk(c, p, n); return;
     default: send_error(c, NP_ERR_BAD, "a frame of an unknown type");

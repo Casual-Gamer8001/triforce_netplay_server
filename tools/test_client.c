@@ -6,7 +6,11 @@
                                                      and says what it hears (who joins, its audience, how many poses, where).
                                                      TEST_CLIENT_FOLLOW=1: its pose is the last one it heard, 1.5 m aside, and
                                                      the animations it hears are sent back as its own (a puppet that follows
-                                                     and moves as the game's own Link) */
+                                                     and moves as the game's own Link)
+     test-client flags LOBBY PASSWORD SYNC_BIN [bit...] [-- host port]   the save's shared flags (the game's netplay/sync.bin):
+                                                     joins, sends the list's digest and a page for each bit given (an index in
+                                                     the list: its Bools, then its keys), then for 5 s says the lobby's merged
+                                                     pages (how many flags each holds) */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -313,6 +317,62 @@ static int peer(const char *lobby, const char *password, const char *map, int se
     return 0;
 }
 
+static int flags(const char *lobby, const char *password, const char *path, int nbits, char **bits) {
+    FILE *f = fopen(path, "rb");
+    CHECK(f, "the sync list");
+    static uint8_t d[8 << 20];
+    const size_t size = fread(d, 1, sizeof d, f);
+    fclose(f);
+    uint32_t head[4];
+    CHECK(size > 16 && (memcpy(head, d, 16), !memcmp(head, "TFSY", 4)), "a sync list");
+    uint32_t digest = 2166136261u;
+    for (size_t i = 0; i < size; i++) digest = (digest ^ d[i]) * 16777619u;
+    if (!digest) digest = 1;
+    const uint32_t total = head[2] + head[3];
+    printf("list: %u flags, %u keys, digest %08x\n", head[2], head[3], digest);
+    Client c;
+    uint8_t t, *pl;
+    size_t n;
+    connect_to(&c), hello(&c, "Flags (test)");
+    if (join(&c, lobby, password, &n) != NP_JOINED) {
+        printf("refused: %.*s\n", (int)(n > 1 ? n - 1 : 0), (const char *)frame_buf + 1);
+        return 1;
+    }
+    save(&c, 0, (const uint8_t *)&digest, 4);
+    static uint8_t pages[NP_MAX_CHUNKS][32];
+    for (int i = 0; i < nbits; i++) {
+        const uint32_t g = (uint32_t)strtoul(bits[i], NULL, 0);
+        CHECK(g < total, "a bit inside the list");
+        pages[g >> 8][(g >> 3) & 31] |= (uint8_t)(1u << (g & 7));
+        save(&c, (uint16_t)(1 + (g >> 8)), pages[g >> 8], 32);
+        printf("sent bit %u (%s, page %u)\n", g, g < head[2] ? "a flag" : "a key", g >> 8);
+    }
+    static uint8_t lobby_pages[NP_MAX_CHUNKS][32];
+    static int seen[NP_MAX_CHUNKS];
+    uint32_t theirs = 0;
+    for (long long end = now_ms() + 5000; now_ms() < end;)
+        while (recv_frame(&c, 10, &t, &pl, &n))
+            if (t == NP_SAVE && n >= 3) {
+                const unsigned k = pl[1] | (unsigned)pl[2] << 8;
+                if (k == 0 && n == 7) memcpy(&theirs, pl + 3, 4);
+                else if (k && k - 1 < NP_MAX_CHUNKS && n == 3 + 32) memcpy(lobby_pages[k - 1], pl + 3, 32), seen[k - 1] = 1;
+            }
+    printf("the lobby's digest: %08x (%s)\n", theirs, theirs == digest ? "the same list" : "ANOTHER list");
+    unsigned all = 0;
+    for (unsigned k = 0; k < (total + 255) / 256; k++) {
+        unsigned on = 0;
+        for (int i = 0; i < 32; i++) on += (unsigned)__builtin_popcount(lobby_pages[k][i]);
+        all += on;
+        if (seen[k]) printf("page %u: %u on\n", k, on);
+        if (getenv("TEST_CLIENT_BITS"))
+            for (unsigned b = 0; b < 256; b++)
+                if (lobby_pages[k][b >> 3] & (1u << (b & 7))) printf("bit %u\n", k * 256 + b);
+    }
+    printf("the lobby's flags on: %u\n", all);
+    send_frame(&c, NP_LEAVE, NULL, 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -328,6 +388,18 @@ int main(int argc, char **argv) {
         if (argc > 7) port = argv[7];
         return peer(argv[2], argv[3], argv[4], argc > 5 ? atoi(argv[5]) : 60);
     }
-    fprintf(stderr, "usage: %s smoke [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port]\n", argv[0]);
+    if (argc >= 5 && !strcmp(argv[1], "flags")) {
+        int nb = argc - 5;
+        for (int i = 5; i < argc; i++)
+            if (!strcmp(argv[i], "--")) {
+                nb = i - 5;
+                if (i + 1 < argc) host = argv[i + 1];
+                if (i + 2 < argc) port = argv[i + 2];
+                break;
+            }
+        return flags(argv[2], argv[3], argv[4], nb, argv + 5);
+    }
+    fprintf(stderr, "usage: %s smoke [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port] | flags LOBBY PASSWORD "
+                    "SYNC_BIN [bit...] [-- host port]\n", argv[0]);
     return 2;
 }
