@@ -9,6 +9,7 @@
 #include <ws2tcpip.h>
 typedef SOCKET Sock;
 #define sock_close closesocket
+#define poll WSAPoll
 #else
 #include <netdb.h>
 #include <netinet/in.h>
