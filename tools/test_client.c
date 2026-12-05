@@ -3,7 +3,9 @@
                                                      merged (only changes sent), a late joiner, ping, leave
      test-client peer LOBBY PASSWORD MAP [seconds] [host] [port]   a stand-in player in MAP (the game's map name, as its log
                                                      says): joins, sends a still pose at the tick while anyone shares the map,
-                                                     and says what it hears (who joins, its audience, how many poses, where) */
+                                                     and says what it hears (who joins, its audience, how many poses, where).
+                                                     TEST_CLIENT_FOLLOW=1: its pose is the last one it heard, 1.5 m aside (a
+                                                     puppet that follows the game's own Link) */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -266,11 +268,13 @@ static int peer(const char *lobby, const char *password, const char *map, int se
     long long next = now_ms(), report = now_ms() + 10000, end = now_ms() + seconds * 1000LL;
     unsigned poses = 0;
     float at[3] = {0, 0, 0};
-    NpPose me;
+    NpPose me, heard;
     memset(&me, 0, sizeof me);
+    int have_heard = 0;
+    const int follow = getenv("TEST_CLIENT_FOLLOW") && atoi(getenv("TEST_CLIENT_FOLLOW")) == 1;
     while (now_ms() < end) {
         while (recv_frame(&c, 10, &t, &pl, &n)) {
-            if (t == NP_POSE && n == 1 + sizeof(NpPose)) poses++, memcpy(at, pl + 1 + 8, sizeof at);
+            if (t == NP_POSE && n == 1 + sizeof(NpPose)) poses++, memcpy(at, pl + 1 + 8, sizeof at), memcpy(&heard, pl + 1, sizeof heard), have_heard = 1;
             else if (t == NP_AUDIENCE && n == 4) {
                 heard_by = (uint32_t)(pl[0] | pl[1] << 8 | pl[2] << 16 | (uint32_t)pl[3] << 24);
                 printf("audience: %s\n", heard_by ? "someone shares the map" : "nobody in the map: no poses sent");
@@ -280,6 +284,10 @@ static int peer(const char *lobby, const char *password, const char *map, int se
         }
         if (now_ms() >= next) {
             next += 1000 / NP_TICK_HZ;
+            if (follow && have_heard) {
+                const uint32_t tick = me.tick;
+                me = heard, me.tick = tick, me.pos[0] += 1.5f;
+            }
             if (heard_by) me.tick++, send_frame(&c, NP_POSE, &me, sizeof me);
         }
         if (now_ms() >= report) {
