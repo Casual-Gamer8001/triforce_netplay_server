@@ -5,6 +5,7 @@
      test-client peer LOBBY PASSWORD MAP [seconds] [host] [port]   a stand-in player in MAP (the game's map name, as its log
                                                      says): joins, sends a still pose at the tick while anyone shares the map,
                                                      and says what it hears (who joins, its audience, how many poses, where).
+                                                     TEST_CLIENT_HERO=<id>: it plays that character (NP_APPEAR_LOOK)
                                                      TEST_CLIENT_FOLLOW=1: its pose is the last one it heard, 1.5 m aside, and
                                                      the animations it hears are sent back as its own (a puppet that follows
                                                      and moves as the game's own Link), wearing what it hears they wear. Their
@@ -375,6 +376,13 @@ static size_t look_write(uint8_t *p, const NpAppear *a, char gear[32][64]) {
         }
     const size_t len = at - (sizeof h + 3);
     p[sizeof h] = NP_APPEAR_GEAR, p[sizeof h + 1] = (uint8_t)len, p[sizeof h + 2] = (uint8_t)(len >> 8);
+    const char *hero = getenv("TEST_CLIENT_HERO");   /* (=<character id>: NP_APPEAR_LOOK, the character this player plays) */
+    const size_t hl = hero ? strlen(hero) : 0;
+    if (hl && hl < NP_LOOK_ID_MAX) {
+        p[at] = NP_APPEAR_LOOK, p[at + 1] = (uint8_t)(hl + 1), p[at + 2] = 0, p[at + 3] = (uint8_t)hl;
+        memcpy(p + at + 4, hero, hl), at += 4 + hl;
+        h.sections = 2, h.hero = 1, memcpy(p, &h, sizeof h);
+    }
     return at;
 }
 static void look_print(const char *who, const NpAppear *a, char gear[32][64]) {
@@ -431,7 +439,10 @@ static int peer(const char *lobby, const char *password, const char *map, int se
                     look_print("their", &a, g);
                     if (!own_look) look = a, memcpy(gear, g, sizeof gear), has_look = 1;
                 }
-                if (follow && !own_look) send_frame(&c, NP_APPEAR, pl + 1, n - 1);
+                if (follow && !own_look && getenv("TEST_CLIENT_HERO") && look_read(pl + 1, n - 1, &a, g)) {   /* (theirs, as the character given) */
+                    uint8_t ap[NP_APPEAR_MAX];
+                    send_frame(&c, NP_APPEAR, ap, look_write(ap, &a, g));
+                } else if (follow && !own_look) send_frame(&c, NP_APPEAR, pl + 1, n - 1);
             }
             else if (t == NP_AUDIENCE && n == 4) {
                 heard_by = (uint32_t)(pl[0] | pl[1] << 8 | pl[2] << 16 | (uint32_t)pl[3] << 24);
