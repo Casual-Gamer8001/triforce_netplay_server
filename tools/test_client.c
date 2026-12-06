@@ -1,6 +1,7 @@
 /* A test client for the server, speaking the same protocol and encryption as the game (src/netplay_proto.h, netplay_crypto.h).
-     test-client smoke [host] [port]                 two players, a wrong password, a pose relayed with its sender, save chunks
-                                                     merged (only changes sent), a late joiner, ping, leave
+     test-client smoke [host] [port]                 two players, a wrong password, a pose relayed with its sender, save items
+                                                     kept (only what is new sent on, a quest's furthest step), a late joiner,
+                                                     ping, leave
      test-client peer LOBBY PASSWORD MAP [seconds] [host] [port]   a stand-in player in MAP (the game's map name, as its log
                                                      says): joins, sends a still pose at the tick while anyone shares the map,
                                                      and says what it hears (who joins, its audience, how many poses, where).
@@ -10,10 +11,10 @@
                                                      gear is printed as heard; stdin (not on Windows), a line each, gives it
                                                      its own instead: "off KIND", "on KIND NAME" (an equip slot kind and its
                                                      actor), "age 0|1"; "copy" theirs again from their next change
-     test-client flags LOBBY PASSWORD SYNC_BIN [bit...] [-- host port]   the save's shared flags (the game's netplay/sync.bin):
-                                                     joins, sends the list's digest and a page for each bit given (an index in
-                                                     the list: its Bools, then its keys, then its quests' step bits), then for 5 s says the lobby's merged
-                                                     pages (how many flags each holds) */
+     test-client save LOBBY PASSWORD [item...] [-- host port]   the lobby's shared save: joins, sends the items given
+                                                     (f:HASH a flag up, k:KEY a key opened, d:HASH a flag lowered, s:HASH:STEP a
+                                                     quest's step; hashes the game's own of the names), then for 3 s counts the
+                                                     lobby's (TEST_CLIENT_ITEMS=1: each one) */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -176,11 +177,16 @@ static uint32_t audience(Client *c) {   /* (the next frame must be NP_AUDIENCE) 
     return (uint32_t)(pl[0] | pl[1] << 8 | pl[2] << 16 | (uint32_t)pl[3] << 24);
 }
 
-static void save(Client *c, uint16_t chunk, const uint8_t *d, size_t n) {
-    uint8_t p[2 + NP_MAX_CHUNK];
-    p[0] = (uint8_t)chunk, p[1] = (uint8_t)(chunk >> 8);
-    memcpy(p + 2, d, n);
-    send_frame(c, NP_SAVE, p, 2 + n);
+/* a save item put in a buffer (NP_SV_*): its size */
+static size_t item(uint8_t *out, uint8_t kind, uint64_t v, uint8_t step) {
+    out[0] = kind;
+    if (kind == NP_SV_KEY) memcpy(out + 1, &v, 8);
+    else {
+        const uint32_t h = (uint32_t)v;
+        memcpy(out + 1, &h, 4);
+        if (kind == NP_SV_STEP) out[5] = step;
+    }
+    return np_sv_size(kind);
 }
 
 static int smoke(void) {
@@ -220,20 +226,30 @@ static int smoke(void) {
     CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_APPEAR && pl[0] == 2 && n == 1 + sizeof child && pl[2] == 1, "an appearance relayed");
     expect_none(&b);
 
-    const uint8_t one[4] = {1, 0, 0, 0}, two[4] = {0, 2, 0, 0}, both[4] = {1, 2, 0, 0};
-    save(&a, 5, one, 4);
-    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_SAVE && pl[0] == NP_SERVER_ID && !memcmp(pl + 3, one, 4), "a chunk back");
-    CHECK(recv_frame(&b, 3000, &t, &pl, &n) && t == NP_SAVE && !memcmp(pl + 3, one, 4), "a chunk to the other");
-    save(&b, 5, one, 4);   /* (nothing new: nobody told) */
+    uint8_t sv[64], want_sv[64];   /* (save items: a flag and a quest's step to the other; known ones and a step back to nobody; the
+                                     furthest step and a key to the other again) */
+    size_t sn = item(sv, NP_SV_FLAG, 0x11111111, 0);
+    sn += item(sv + sn, NP_SV_STEP, 0x22222222, 3);
+    send_frame(&a, NP_SAVE, sv, sn);
+    CHECK(recv_frame(&b, 3000, &t, &pl, &n) && t == NP_SAVE && pl[0] == NP_SERVER_ID && n == 1 + sn && !memcmp(pl + 1, sv, sn), "save items to the other");
+    expect_none(&a);
+    sn = item(sv, NP_SV_FLAG, 0x11111111, 0);
+    sn += item(sv + sn, NP_SV_STEP, 0x22222222, 2);
+    send_frame(&b, NP_SAVE, sv, sn);
     expect_none(&a), expect_none(&b);
-    save(&b, 5, two, 4);
-    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_SAVE && !memcmp(pl + 3, both, 4), "chunks merged");
-    CHECK(recv_frame(&b, 3000, &t, &pl, &n) && t == NP_SAVE && !memcmp(pl + 3, both, 4), "chunks merged, to the sender too");
+    sn = item(sv, NP_SV_STEP, 0x22222222, 5);
+    sn += item(sv + sn, NP_SV_KEY, 0x123456789abcULL, 0);
+    send_frame(&b, NP_SAVE, sv, sn);
+    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_SAVE && n == 1 + sn && !memcmp(pl + 1, sv, sn), "a further step and a key");
+    expect_none(&b);
+    size_t wn = item(want_sv, NP_SV_FLAG, 0x11111111, 0);
+    wn += item(want_sv + wn, NP_SV_KEY, 0x123456789abcULL, 0);
+    wn += item(want_sv + wn, NP_SV_STEP, 0x22222222, 5);
 
     connect_to(&late), hello(&late, "Late");
     CHECK(join(&late, "hyrule", "a long secret", &n) == NP_JOINED && frame_buf[NP_NAME + 1] == 2, "a late joiner");
     CHECK(recv_frame(&late, 3000, &t, &pl, &n) && t == NP_APPEAR && pl[0] == 2 && pl[2] == 1, "the late joiner gets the kept appearance");
-    CHECK(recv_frame(&late, 3000, &t, &pl, &n) && t == NP_SAVE && (pl[1] | pl[2] << 8) == 5 && !memcmp(pl + 3, both, 4),
+    CHECK(recv_frame(&late, 3000, &t, &pl, &n) && t == NP_SAVE && n == 1 + wn && !memcmp(pl + 1, want_sv, wn),
           "the late joiner gets the save");
 
     const uint8_t stamp[4] = {1, 2, 3, 4};
@@ -262,7 +278,7 @@ static int smoke(void) {
     for (int k = 0; k < 4 && !out; k++) out = recv_frame(&a, 1000, &t, &pl, &n) && t == NP_PEER_OUT && pl[0] == 2;
     CHECK(out, "the others told Tyler left");
     printf("ok: key exchange, join with a proof, a wrong password, scenes and audiences, motion relay by scene, appearances kept and "
-           "relayed, save merge, late join, ping, a tampered frame, leave\n");
+           "relayed, save items kept, late join, ping, a tampered frame, leave\n");
     return 0;
 }
 
@@ -325,6 +341,7 @@ static int peer(const char *lobby, const char *password, const char *map, int se
     uint32_t heard_by = 0;
     long long next = now_ms(), report = now_ms() + 10000, end = now_ms() + seconds * 1000LL;
     unsigned poses = 0;
+    unsigned long long pose_bytes = 0, pose_most = 0;   /* (their motion frames' payloads, the sender's byte not counted) */
     float at[3] = {0, 0, 0};
     NpMotion me;
     memset(&me, 0, sizeof me);
@@ -339,7 +356,8 @@ static int peer(const char *lobby, const char *password, const char *map, int se
     while (now_ms() < end) {
         while (recv_frame(&c, 10, &t, &pl, &n)) {
             if (t == NP_MOTION && n >= 1 + sizeof(NpMotion)) {
-                poses++, memcpy(at, pl + 1 + 4, sizeof at);
+                poses++, memcpy(at, pl + 1 + 4, sizeof at), pose_bytes += n - 1;
+                if (n - 1 > pose_most) pose_most = n - 1;
                 if (follow && heard_by) {   /* (theirs as ours, 1.5 m aside: a puppet that moves as they do) */
                     uint8_t back[NP_MAX_PAYLOAD];
                     memcpy(back, pl + 1, n - 1);
@@ -394,7 +412,8 @@ static int peer(const char *lobby, const char *password, const char *map, int se
         }
         if (now_ms() >= report) {
             report += 10000;
-            printf("poses heard: %u, last at %.1f %.1f %.1f\n", poses, at[0], at[1], at[2]);
+            printf("poses heard: %u, last at %.1f %.1f %.1f; %.1f bytes a pose on average, %llu at most\n", poses, at[0], at[1], at[2],
+                   poses ? (double)pose_bytes / poses : 0.0, pose_most);
             fflush(stdout);
         }
     }
@@ -403,64 +422,51 @@ static int peer(const char *lobby, const char *password, const char *map, int se
     return 0;
 }
 
-static int flags(const char *lobby, const char *password, const char *path, int nbits, char **bits) {
-    FILE *f = fopen(path, "rb");
-    CHECK(f, "the sync list");
-    static uint8_t d[8 << 20];
-    const size_t size = fread(d, 1, sizeof d, f);
-    fclose(f);
-    uint32_t head[4];
-    CHECK(size > 16 && (memcpy(head, d, 16), !memcmp(head, "TFSY", 4)), "a sync list");
-    uint32_t digest = 2166136261u;
-    for (size_t i = 0; i < size; i++) digest = (digest ^ d[i]) * 16777619u;
-    if (!digest) digest = 1;
-    uint32_t total = head[2] + head[3], quests = 0, n_start = 0;   /* (and the quests' step bits after them, version 4) */
-    size_t at = 16 + 5ULL * head[2] + 9ULL * head[3];
-    if (head[1] >= 4 && at + 4 <= size) {
-        memcpy(&n_start, d + at, 4), at += 4 + 4ULL * n_start;
-        if (at + 4 <= size) memcpy(&quests, d + at, 4), at += 4;
-        for (uint32_t k = 0, n; k < quests && at + 8 <= size; k++) memcpy(&n, d + at + 4, 4), total += n - 1, at += 8 + 4ULL * n;
+/* save mode's items: f:HASH a flag up, k:KEY a key opened, d:HASH a flag lowered, s:HASH:STEP a quest's step */
+static int save_mode(const char *lobby, const char *password, int count, char **items) {
+    uint8_t sv[NP_SAVE_BATCH];
+    size_t sn = 0;
+    for (int i = 0; i < count; i++) {
+        const char *x = items[i];
+        const uint8_t kind = x[0] == 'f' ? NP_SV_FLAG : x[0] == 'k' ? NP_SV_KEY : x[0] == 'd' ? NP_SV_DOWN : x[0] == 's' ? NP_SV_STEP : 0;
+        CHECK(kind && x[1] == ':' && sn + np_sv_size(kind) <= sizeof sv, "an item: f:HASH, k:KEY, d:HASH or s:HASH:STEP");
+        char *end;
+        const uint64_t v = strtoull(x + 2, &end, 0);
+        const unsigned step = kind == NP_SV_STEP && *end == ':' ? (unsigned)strtoul(end + 1, NULL, 0) : 0;
+        CHECK(kind != NP_SV_STEP || (step > 0 && step < 256), "a step from 1 to 255");
+        sn += item(sv + sn, kind, v, (uint8_t)step);
     }
-    printf("list: %u flags, %u keys, %u quests (bits %u to %u), digest %08x\n", head[2], head[3], quests, head[2] + head[3], total, digest);
     Client c;
     uint8_t t, *pl;
     size_t n;
-    connect_to(&c), hello(&c, "Flags (test)");
+    connect_to(&c), hello(&c, "Save (test)");
     if (join(&c, lobby, password, &n) != NP_JOINED) {
         printf("refused: %.*s\n", (int)(n > 1 ? n - 1 : 0), (const char *)frame_buf + 1);
         return 1;
     }
-    save(&c, 0, (const uint8_t *)&digest, 4);
-    static uint8_t pages[NP_MAX_CHUNKS][32];
-    for (int i = 0; i < nbits; i++) {
-        const uint32_t g = (uint32_t)strtoul(bits[i], NULL, 0);
-        CHECK(g < total, "a bit inside the list");
-        pages[g >> 8][(g >> 3) & 31] |= (uint8_t)(1u << (g & 7));
-        save(&c, (uint16_t)(1 + (g >> 8)), pages[g >> 8], 32);
-        printf("sent bit %u (%s, page %u)\n", g, g < head[2] ? "a flag" : "a key", g >> 8);
-    }
-    static uint8_t lobby_pages[NP_MAX_CHUNKS][32];
-    static int seen[NP_MAX_CHUNKS];
-    uint32_t theirs = 0;
-    for (long long end = now_ms() + 5000; now_ms() < end;)
+    if (sn) send_frame(&c, NP_SAVE, sv, sn), printf("sent %d items\n", count);
+    static const char *const names[] = {"", "flag", "key", "down", "step"};
+    unsigned got[5] = {0}, frames = 0;
+    const int show = getenv("TEST_CLIENT_ITEMS") != NULL;
+    for (long long end = now_ms() + 3000; now_ms() < end;)
         while (recv_frame(&c, 10, &t, &pl, &n))
-            if (t == NP_SAVE && n >= 3) {
-                const unsigned k = pl[1] | (unsigned)pl[2] << 8;
-                if (k == 0 && n == 7) memcpy(&theirs, pl + 3, 4);
-                else if (k && k - 1 < NP_MAX_CHUNKS && n == 3 + 32) memcpy(lobby_pages[k - 1], pl + 3, 32), seen[k - 1] = 1;
+            if (t == NP_SAVE && n >= 1) {
+                frames++;
+                for (size_t at = 1; at < n;) {
+                    const uint8_t kind = pl[at];
+                    const size_t sz = np_sv_size(kind);
+                    if (!sz || at + sz > n) break;
+                    got[kind]++;
+                    if (show) {
+                        uint64_t v = 0;
+                        memcpy(&v, pl + at + 1, kind == NP_SV_KEY ? 8 : 4);
+                        if (kind == NP_SV_STEP) printf("step 0x%08llx %u\n", (unsigned long long)v, pl[at + 5]);
+                        else printf("%s 0x%llx\n", names[kind], (unsigned long long)v);
+                    }
+                    at += sz;
+                }
             }
-    printf("the lobby's digest: %08x (%s)\n", theirs, theirs == digest ? "the same list" : "ANOTHER list");
-    unsigned all = 0;
-    for (unsigned k = 0; k < (total + 255) / 256; k++) {
-        unsigned on = 0;
-        for (int i = 0; i < 32; i++) on += (unsigned)__builtin_popcount(lobby_pages[k][i]);
-        all += on;
-        if (seen[k]) printf("page %u: %u on\n", k, on);
-        if (getenv("TEST_CLIENT_BITS"))
-            for (unsigned b = 0; b < 256; b++)
-                if (lobby_pages[k][b >> 3] & (1u << (b & 7))) printf("bit %u\n", k * 256 + b);
-    }
-    printf("the lobby's flags on: %u\n", all);
+    printf("the lobby's save: %u flags up, %u keys, %u flags down, %u quests (%u frames)\n", got[1], got[2], got[3], got[4], frames);
     send_frame(&c, NP_LEAVE, NULL, 0);
     return 0;
 }
@@ -480,18 +486,18 @@ int main(int argc, char **argv) {
         if (argc > 7) port = argv[7];
         return peer(argv[2], argv[3], argv[4], argc > 5 ? atoi(argv[5]) : 60);
     }
-    if (argc >= 5 && !strcmp(argv[1], "flags")) {
-        int nb = argc - 5;
-        for (int i = 5; i < argc; i++)
+    if (argc >= 4 && !strcmp(argv[1], "save")) {
+        int nb = argc - 4;
+        for (int i = 4; i < argc; i++)
             if (!strcmp(argv[i], "--")) {
-                nb = i - 5;
+                nb = i - 4;
                 if (i + 1 < argc) host = argv[i + 1];
                 if (i + 2 < argc) port = argv[i + 2];
                 break;
             }
-        return flags(argv[2], argv[3], argv[4], nb, argv + 5);
+        return save_mode(argv[2], argv[3], nb, argv + 4);
     }
-    fprintf(stderr, "usage: %s smoke [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port] | flags LOBBY PASSWORD "
-                    "SYNC_BIN [bit...] [-- host port]\n", argv[0]);
+    fprintf(stderr, "usage: %s smoke [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port] | save LOBBY PASSWORD "
+                    "[f:HASH|k:KEY|d:HASH|s:HASH:STEP...] [-- host port]\n", argv[0]);
     return 2;
 }

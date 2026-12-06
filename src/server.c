@@ -4,9 +4,9 @@
    Per connection: NP_KEY each way (netplay_crypto.h: every frame after is sealed); HELLO (name) -> WELCOME; JOIN (lobby, proof
    of its password) -> JOINED + PEER_IN to the others, or CREATE_ASK when there is no such lobby and CREATE (its verifier)
    makes it. The password itself never reaches the server. Then POSE and
-   EVENT are relayed to the lobby's others with the sender's id put in front by the server; SAVE chunks are merged into the
-   lobby's copy (np_merge_rule) and the merged chunk goes to the others only when it changed. A late joiner gets every chunk
-   the lobby has. Every frame is checked for its size and its state; a connection over its byte rate is closed.
+   EVENT are relayed to the lobby's others with the sender's id put in front by the server; SAVE items (flags up, keys,
+   flags lowered, quests' steps) are kept by the lobby, each once (a step: the furthest), and only those new to it go to the
+   others. A late joiner gets all the lobby has. Every frame is checked for its size and its state; a connection over its byte rate is closed.
 
    Usage: triforce-coop-server [--port N] [--bind ADDR] [--max-lobbies N] */
 #ifdef _WIN32
@@ -73,12 +73,58 @@ typedef struct {
     int closing;                        /* close once the output is sent */
 } Conn;
 
+/* a lobby's save items of one kind: their values (a flag's hash, a key, a quest's hash) with a byte each (a step), open
+   addressing, 0 never kept */
+typedef struct {
+    uint64_t *k;
+    uint8_t *v;
+    uint32_t n, cap;
+} Set;
+
+static uint64_t mix(uint64_t x) {
+    x ^= x >> 33, x *= 0xff51afd7ed558ccdULL, x ^= x >> 33;
+    return x;
+}
+static int set_grow(Set *s) {
+    const uint32_t cap = s->cap ? s->cap * 2 : 256;
+    uint64_t *k = (uint64_t *)calloc(cap, 8);
+    uint8_t *v = (uint8_t *)calloc(cap, 1);
+    if (!k || !v) {
+        free(k), free(v);
+        return 0;
+    }
+    for (uint32_t i = 0; i < s->cap; i++)
+        if (s->k[i]) {
+            uint32_t j = (uint32_t)mix(s->k[i]) & (cap - 1);
+            while (k[j]) j = (j + 1) & (cap - 1);
+            k[j] = s->k[i], v[j] = s->v[i];
+        }
+    free(s->k), free(s->v);
+    s->k = k, s->v = v, s->cap = cap;
+    return 1;
+}
+/* 1 new to the set (a step: further), 0 known, -1 no room */
+static int set_put(Set *s, uint64_t key, uint8_t v) {
+    if (!key) return 0;
+    if ((s->n + 1) * 2 > s->cap && (s->n >= NP_SAVE_MAX || !set_grow(s))) return -1;
+    for (uint32_t i = (uint32_t)mix(key) & (s->cap - 1);; i = (i + 1) & (s->cap - 1)) {
+        if (!s->k[i]) {
+            s->k[i] = key, s->v[i] = v, s->n++;
+            return 1;
+        }
+        if (s->k[i] == key) {
+            if (v <= s->v[i]) return 0;
+            s->v[i] = v;
+            return 1;
+        }
+    }
+}
+
 typedef struct {
     int used;
     char name[NP_NAME + 1];
     uint8_t verifier[32];
-    uint8_t *chunk[NP_MAX_CHUNKS];
-    uint16_t chunk_n[NP_MAX_CHUNKS];
+    Set save[4];   /* (by NP_SV_* kind - 1) */
 } Lobby;
 
 static Conn conns[MAX_CONNS];
@@ -184,7 +230,7 @@ static void audiences(int l) {
 }
 
 static void lobby_free(int l) {
-    for (int k = 0; k < NP_MAX_CHUNKS; k++) free(lobbies[l].chunk[k]);
+    for (int k = 0; k < 4; k++) free(lobbies[l].save[k].k), free(lobbies[l].save[k].v);
     memset(&lobbies[l], 0, sizeof lobbies[l]);
 }
 
@@ -245,11 +291,30 @@ static void enter(Conn *c, int l) {   /* (the proof good: in the lobby, its othe
         if (&conns[i] != c && conns[i].state == 3 && conns[i].lobby == l && conns[i].appear_n)
             send_frame(c, NP_APPEAR, &conns[i].id, 1, conns[i].appear, conns[i].appear_n);
     if (c->appear_n) to_lobby(l, c, NP_APPEAR, &c->id, 1, c->appear, c->appear_n);   /* (ours, sent before we were in) */
-    for (int k = 0; k < NP_MAX_CHUNKS; k++)   /* (a late joiner: the lobby's whole save so far) */
-        if (lobbies[l].chunk[k]) {
-            uint8_t head[3] = {NP_SERVER_ID, (uint8_t)k, (uint8_t)(k >> 8)};
-            send_frame(c, NP_SAVE, head, 3, lobbies[l].chunk[k], lobbies[l].chunk_n[k]);
+    {   /* (a late joiner: the lobby's whole save so far, NP_SAVE_BATCH bytes a frame) */
+        uint8_t buf[1 + NP_SAVE_BATCH];
+        size_t n = 1;
+        buf[0] = NP_SERVER_ID;
+        size_t items = 0;
+        for (uint8_t kind = NP_SV_FLAG; kind <= NP_SV_STEP; kind++) {
+            const Set *s = &lobbies[l].save[kind - 1];
+            const size_t sz = np_sv_size(kind);
+            for (uint32_t i = 0; i < s->cap; i++) {
+                if (!s->k[i]) continue;
+                if (n + sz > sizeof buf) send_frame(c, NP_SAVE, buf, n, NULL, 0), n = 1;
+                buf[n] = kind;
+                if (kind == NP_SV_KEY) memcpy(buf + n + 1, &s->k[i], 8);
+                else {
+                    const uint32_t h = (uint32_t)s->k[i];
+                    memcpy(buf + n + 1, &h, 4);
+                    if (kind == NP_SV_STEP) buf[n + 5] = s->v[i];
+                }
+                n += sz, items++;
+            }
         }
+        if (n > 1) send_frame(c, NP_SAVE, buf, n, NULL, 0);
+        if (items) say("%s given the lobby's save: %zu items", c->name, items);
+    }
     c->audience = 0;
     audiences(l);
     say("%s joined lobby '%s' as player %d (%d in it)", c->name, lobbies[l].name, id, lobby_count(l));
@@ -345,41 +410,35 @@ static void key_exchange(Conn *c, const uint8_t *p, size_t n) {
     c->keyed = 1;
 }
 
-static void save_chunk(Conn *c, const uint8_t *p, size_t n) {
-    if (n < 3 || n - 2 > NP_MAX_CHUNK) {
-        send_error(c, NP_ERR_BAD, "a save chunk of a wrong size");
-        return;
-    }
-    const uint16_t k = (uint16_t)(p[0] | p[1] << 8);
-    const uint8_t *d = p + 2;
-    const uint16_t dn = (uint16_t)(n - 2);
-    if (k >= NP_MAX_CHUNKS) {
-        send_error(c, NP_ERR_BAD, "a save chunk past the last");
+/* a player's save items: each kept by the lobby, and those new to it given to the others */
+static void save_items(Conn *c, const uint8_t *p, size_t n) {
+    if (!n || n > NP_SAVE_BATCH) {
+        send_error(c, NP_ERR_BAD, "save items of a wrong size");
         return;
     }
     Lobby *L = &lobbies[c->lobby];
-    if (!L->chunk[k]) {
-        L->chunk[k] = (uint8_t *)calloc(1, NP_MAX_CHUNK);
-        if (!L->chunk[k]) return;
-    } else if (L->chunk_n[k] != dn && np_merge_rule(k) != NP_MERGE_REPLACE) {
-        send_error(c, NP_ERR_BAD, "a save chunk whose size changed");
-        return;
-    }
-    uint8_t *m = L->chunk[k];
-    int changed = L->chunk_n[k] != dn;
-    for (uint16_t i = 0; i < dn; i++) {
-        const uint8_t was = m[i];
-        switch (np_merge_rule(k)) {
-        case NP_MERGE_OR: m[i] |= d[i]; break;
-        case NP_MERGE_MAX_U8: if (d[i] > m[i]) m[i] = d[i]; break;
-        default: m[i] = d[i]; break;
+    uint8_t news[1 + NP_SAVE_BATCH];
+    size_t nn = 1;
+    news[0] = NP_SERVER_ID;
+    for (size_t at = 0; at < n;) {
+        const uint8_t kind = p[at];
+        const size_t sz = np_sv_size(kind);
+        if (!sz || at + sz > n) {
+            send_error(c, NP_ERR_BAD, "a save item of no known kind or a wrong size");
+            return;
         }
-        changed |= m[i] != was;
+        uint64_t key = 0;
+        uint8_t v = 0;
+        if (kind == NP_SV_KEY) memcpy(&key, p + at + 1, 8);
+        else {
+            uint32_t h;
+            memcpy(&h, p + at + 1, 4);
+            key = h, v = kind == NP_SV_STEP ? p[at + 5] : 0;
+        }
+        if (set_put(&L->save[kind - 1], key, v) > 0) memcpy(news + nn, p + at, sz), nn += sz;
+        at += sz;
     }
-    L->chunk_n[k] = dn;
-    if (!changed) return;   /* (nothing new: nobody told) */
-    uint8_t head[3] = {NP_SERVER_ID, (uint8_t)k, (uint8_t)(k >> 8)};
-    to_lobby(c->lobby, NULL, NP_SAVE, head, 3, m, dn);   /* (the sender too: its copy may be behind the merge) */
+    if (nn > 1) to_lobby(c->lobby, c, NP_SAVE, news, nn, NULL, 0);   /* (the sender has them) */
 }
 
 static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
@@ -451,7 +510,7 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
                     send_frame(&conns[i], NP_EVENT, &c->id, 1, p, n);
         } else to_lobby(c->lobby, c, NP_EVENT, &c->id, 1, p, n);
         return;
-    case NP_SAVE: save_chunk(c, p, n); return;
+    case NP_SAVE: save_items(c, p, n); return;
     default: send_error(c, NP_ERR_BAD, "a frame of an unknown type");
     }
 }

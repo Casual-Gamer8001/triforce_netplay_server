@@ -16,15 +16,15 @@
 #include <math.h>
 #include <stdint.h>
 
-#define NP_PROTO_VERSION 6
+#define NP_PROTO_VERSION 7
 #define NP_DEFAULT_PORT 27620
-#define NP_MAX_PAYLOAD 4096
+#define NP_MAX_PAYLOAD 8192   /* (a reliable frame's size at most) */
 #define NP_HEADER 3
 #define NP_NAME 32
 #define NP_MAX_PLAYERS 16
 #define NP_SERVER_ID 0xff
-#define NP_MAX_CHUNKS 1024
-#define NP_MAX_CHUNK 1024
+#define NP_SAVE_BATCH 4096   /* (an NP_SAVE's items at most, in bytes: a client sends one a quarter second; a joiner's are in these) */
+#define NP_SAVE_MAX 65536    /* (the items of each kind a lobby keeps at most) */
 #define NP_TICK_HZ 20
 
 enum {
@@ -48,7 +48,11 @@ enum {
                          only within the sender's scene. Where the player is and how they move: nothing else */
     NP_EVENT = 17,    /* c->s: u16 kind (NP_EV_*), data; s->c: u8 sender, u16 kind, data. Relayed to the lobby's others, or
                          as its kind says */
-    NP_SAVE = 18,     /* c->s: u16 chunk, data; s->c: u8 sender (NP_SERVER_ID: the lobby's merged copy), u16 chunk, data */
+    NP_SAVE = 18,     /* c->s: save items (NP_SV_*: u8 kind, then its data), NP_SAVE_BATCH bytes at most; s->c: u8 sender
+                         (NP_SERVER_ID), items. The lobby's shared save is what its players' items add up to: the server keeps
+                         each flag and key once, and each quest's furthest step, gives the others only what is new to it, and a
+                         joiner all of it. An item is named by the game's own hash of its name: a list of another game build
+                         shares what both know */
     NP_APPEAR = 20,   /* c->s: NpAppear, then its sections; s->c: u8 sender, the same. How the player looks (body, hero, gear,
                          colours): sent when it changes and on joining; the server keeps each player's last and gives every
                          one to whoever joins, and relays it to the whole lobby (not by scene: everyone keeps it) */
@@ -110,10 +114,16 @@ static inline uint32_t np_scene_id(const char *map) {
     return h ? h : 1;
 }
 
-/* how the server merges a save chunk into the lobby's copy (by the chunk's id: the client does not choose) */
-enum { NP_MERGE_OR = 0, NP_MERGE_MAX_U8, NP_MERGE_REPLACE };
-static inline int np_merge_rule(uint16_t chunk) {
-    return chunk < 512 ? NP_MERGE_OR : chunk < 768 ? NP_MERGE_MAX_U8 : NP_MERGE_REPLACE;   /* (draft ranges: flags, counters, the rest) */
+/* save items' kinds: u8 kind, then */
+enum {
+    NP_SV_FLAG = 1,   /* u32 a Bool's name hash: up (progress) */
+    NP_SV_KEY = 2,    /* u64 a Bool64bitKey: opened for good (a chest) */
+    NP_SV_DOWN = 3,   /* u32 a Bool's name hash: lowered (progress that goes down: Mido stops blocking) */
+    NP_SV_STEP = 4,   /* u32 a quest Enum's name hash, u8 its step (its value's place in the quest's order): the furthest kept */
+};
+/* an item's size, its kind's byte with it; 0 no such kind */
+static inline size_t np_sv_size(uint8_t kind) {
+    return kind == NP_SV_FLAG || kind == NP_SV_DOWN ? 5 : kind == NP_SV_KEY ? 9 : kind == NP_SV_STEP ? 6 : 0;
 }
 
 #endif
