@@ -77,3 +77,7 @@ server running on port 27620:
 ./build/test-client smoke                     # every server behaviour, including a tampered frame
 ./build/test-client peer LOBBY PASSWORD MAP 60    # a stand-in second player in MAP (the game logs its map's name)
 ```
+
+## License
+
+GPL-3.0, as Triforce is (LICENSE). third_party/monocypher keeps its own licence (BSD-2-Clause or CC0, third_party/monocypher/LICENCE.md).

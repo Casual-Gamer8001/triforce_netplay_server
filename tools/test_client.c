@@ -12,7 +12,7 @@
                                                      actor), "age 0|1"; "copy" theirs again from their next change
      test-client flags LOBBY PASSWORD SYNC_BIN [bit...] [-- host port]   the save's shared flags (the game's netplay/sync.bin):
                                                      joins, sends the list's digest and a page for each bit given (an index in
-                                                     the list: its Bools, then its keys), then for 5 s says the lobby's merged
+                                                     the list: its Bools, then its keys, then its quests' step bits), then for 5 s says the lobby's merged
                                                      pages (how many flags each holds) */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -414,8 +414,14 @@ static int flags(const char *lobby, const char *password, const char *path, int 
     uint32_t digest = 2166136261u;
     for (size_t i = 0; i < size; i++) digest = (digest ^ d[i]) * 16777619u;
     if (!digest) digest = 1;
-    const uint32_t total = head[2] + head[3];
-    printf("list: %u flags, %u keys, digest %08x\n", head[2], head[3], digest);
+    uint32_t total = head[2] + head[3], quests = 0, n_start = 0;   /* (and the quests' step bits after them, version 4) */
+    size_t at = 16 + 5ULL * head[2] + 9ULL * head[3];
+    if (head[1] >= 4 && at + 4 <= size) {
+        memcpy(&n_start, d + at, 4), at += 4 + 4ULL * n_start;
+        if (at + 4 <= size) memcpy(&quests, d + at, 4), at += 4;
+        for (uint32_t k = 0, n; k < quests && at + 8 <= size; k++) memcpy(&n, d + at + 4, 4), total += n - 1, at += 8 + 4ULL * n;
+    }
+    printf("list: %u flags, %u keys, %u quests (bits %u to %u), digest %08x\n", head[2], head[3], quests, head[2] + head[3], total, digest);
     Client c;
     uint8_t t, *pl;
     size_t n;
