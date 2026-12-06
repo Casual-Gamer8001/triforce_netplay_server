@@ -97,7 +97,12 @@ typedef struct {
     uint8_t sections;
 } NpAppear;
 #define NP_APPEAR_MAX 1024
-enum { NP_APPEAR_GEAR = 1 };   /* (a section: u8 count, then {u8 the game's equip slot kind, u8 length, the actor's name} each) */
+/* (sections: NP_APPEAR_GEAR u8 count, then {u8 the game's equip slot kind, u8 length, the actor's name} each. NP_APPEAR_HANDS
+   what is in hand: u8 count, then {u8 EquipmentUser slot, u8 flags (1 a placement follows, 2 a name), u16 the bone its piece
+   hangs from, [12 s16: the piece's 3x4 placement from the bone in 1/4096; none, unturned at it], [u8 length, the piece's row
+   name]} each, for each awake piece of the hand slots (what is put away sleeps). A reader skips a kind it does not know) */
+enum { NP_APPEAR_GEAR = 1, NP_APPEAR_HANDS = 2 };
+#define NP_HANDS_MAX 320
 
 /* a rotation's rows as a quaternion, and back */
 static inline void np_quat_of(const float m[9], float q[4]) {
