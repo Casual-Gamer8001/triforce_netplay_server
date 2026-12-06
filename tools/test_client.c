@@ -6,7 +6,10 @@
                                                      and says what it hears (who joins, its audience, how many poses, where).
                                                      TEST_CLIENT_FOLLOW=1: its pose is the last one it heard, 1.5 m aside, and
                                                      the animations it hears are sent back as its own (a puppet that follows
-                                                     and moves as the game's own Link)
+                                                     and moves as the game's own Link), wearing what it hears they wear. Their
+                                                     gear is printed as heard; stdin (not on Windows), a line each, gives it
+                                                     its own instead: "off KIND", "on KIND NAME" (an equip slot kind and its
+                                                     actor), "age 0|1"; "copy" theirs again from their next change
      test-client flags LOBBY PASSWORD SYNC_BIN [bit...] [-- host port]   the save's shared flags (the game's netplay/sync.bin):
                                                      joins, sends the list's digest and a page for each bit given (an index in
                                                      the list: its Bools, then its keys), then for 5 s says the lobby's merged
@@ -263,6 +266,50 @@ static int smoke(void) {
     return 0;
 }
 
+/* an appearance's gear (NP_APPEAR_GEAR) read into names by slot kind, and written back: 0 none */
+static int look_read(const uint8_t *p, size_t n, NpAppear *a, char gear[32][64]) {
+    if (n < sizeof *a) return 0;
+    memcpy(a, p, sizeof *a), memset(gear, 0, 32 * 64);
+    size_t at = sizeof *a;
+    for (int s = 0; s < a->sections && at + 3 <= n; s++) {
+        const size_t len = p[at + 1] | (size_t)p[at + 2] << 8, body = at + 3;
+        if (body + len > n) return 0;
+        if (p[at] == NP_APPEAR_GEAR && len) {
+            size_t g = body + 1;
+            for (int i = 0; i < p[body] && g + 2 <= body + len; i++) {
+                const uint8_t kind = p[g], l = p[g + 1];
+                if (g + 2 + l > body + len) return 0;
+                if (kind < 32) snprintf(gear[kind], 64, "%.*s", (int)l, (const char *)p + g + 2);
+                g += 2 + l;
+            }
+        }
+        at = body + len;
+    }
+    return 1;
+}
+static size_t look_write(uint8_t *p, const NpAppear *a, char gear[32][64]) {
+    NpAppear h = *a;
+    h.sections = 1;
+    memcpy(p, &h, sizeof h);
+    size_t at = sizeof h + 3, count = at++;
+    p[count] = 0;
+    for (int k = 0; k < 32; k++)
+        if (gear[k][0]) {
+            const size_t l = strlen(gear[k]);
+            p[at] = (uint8_t)k, p[at + 1] = (uint8_t)l, memcpy(p + at + 2, gear[k], l), at += 2 + l, p[count]++;
+        }
+    const size_t len = at - (sizeof h + 3);
+    p[sizeof h] = NP_APPEAR_GEAR, p[sizeof h + 1] = (uint8_t)len, p[sizeof h + 2] = (uint8_t)(len >> 8);
+    return at;
+}
+static void look_print(const char *who, const NpAppear *a, char gear[32][64]) {
+    printf("%s look: %s", who, a->age ? "child" : "adult");
+    for (int k = 0; k < 32; k++)
+        if (gear[k][0]) printf(", %d %s", k, gear[k]);
+    printf("\n");
+    fflush(stdout);
+}
+
 static int peer(const char *lobby, const char *password, const char *map, int seconds) {
     Client c;
     uint8_t t, *pl;
@@ -283,6 +330,12 @@ static int peer(const char *lobby, const char *password, const char *map, int se
     memset(&me, 0, sizeof me);
     me.rot[3] = 1;
     const int follow = getenv("TEST_CLIENT_FOLLOW") && atoi(getenv("TEST_CLIENT_FOLLOW")) == 1;
+    /* (stdin, a line each: "off KIND", "on KIND NAME", "age 0|1" wear our own look from then; "copy" theirs again) */
+    NpAppear look = {1, 0, 0, 1};
+    static char gear[32][64];
+    int own_look = 0, has_look = 0;
+    char line[256];
+    size_t line_n = 0;
     while (now_ms() < end) {
         while (recv_frame(&c, 10, &t, &pl, &n)) {
             if (t == NP_MOTION && n >= 1 + sizeof(NpMotion)) {
@@ -294,7 +347,15 @@ static int peer(const char *lobby, const char *password, const char *map, int se
                     memcpy(&x, back + 4, 4), x += 1.5f, memcpy(back + 4, &x, 4);
                     send_frame(&c, NP_MOTION, back, n - 1);
                 }
-            } else if (t == NP_APPEAR && n > 1 && follow) send_frame(&c, NP_APPEAR, pl + 1, n - 1);   /* (and looks as they do) */
+            } else if (t == NP_APPEAR && n > 1) {   /* (and looks as they do, until stdin says otherwise) */
+                NpAppear a;
+                char g[32][64];
+                if (look_read(pl + 1, n - 1, &a, g)) {
+                    look_print("their", &a, g);
+                    if (!own_look) look = a, memcpy(gear, g, sizeof gear), has_look = 1;
+                }
+                if (follow && !own_look) send_frame(&c, NP_APPEAR, pl + 1, n - 1);
+            }
             else if (t == NP_AUDIENCE && n == 4) {
                 heard_by = (uint32_t)(pl[0] | pl[1] << 8 | pl[2] << 16 | (uint32_t)pl[3] << 24);
                 printf("audience: %s\n", heard_by ? "someone shares the map" : "nobody in the map: no poses sent");
@@ -302,6 +363,31 @@ static int peer(const char *lobby, const char *password, const char *map, int se
             else if (t == NP_PEER_IN) printf("%.*s joined\n", NP_NAME, (const char *)pl + 1);
             else if (t == NP_PEER_OUT) printf("player %d left\n", pl[0]);
         }
+#ifndef _WIN32
+        struct pollfd in = {0, POLLIN, 0};
+        while (poll(&in, 1, 0) > 0 && (in.revents & POLLIN)) {
+            char ch;
+            if (read(0, &ch, 1) != 1) break;
+            if (ch != '\n') {
+                if (line_n + 1 < sizeof line) line[line_n++] = ch;
+                continue;
+            }
+            line[line_n] = 0, line_n = 0;
+            int k = -1;
+            char name[64] = "";
+            if (!strcmp(line, "copy")) own_look = 0, printf("copying their look again\n");
+            else if (sscanf(line, "off %d", &k) == 1 && k >= 0 && k < 32) gear[k][0] = 0, own_look = has_look = 1;
+            else if (sscanf(line, "on %d %63s", &k, name) == 2 && k >= 0 && k < 32) snprintf(gear[k], 64, "%s", name), own_look = has_look = 1;
+            else if (sscanf(line, "age %d", &k) == 1) look.age = (uint8_t)(k ? 1 : 0), own_look = has_look = 1;
+            else printf("? %s\n", line);
+            if (own_look && has_look) {
+                uint8_t ap[NP_APPEAR_MAX];
+                send_frame(&c, NP_APPEAR, ap, look_write(ap, &look, gear));
+                look_print("our", &look, gear);
+            }
+            fflush(stdout);
+        }
+#endif
         if (now_ms() >= next) {
             next += 1000 / NP_TICK_HZ;
             if (heard_by && !follow) me.tick++, send_frame(&c, NP_MOTION, &me, sizeof me);
