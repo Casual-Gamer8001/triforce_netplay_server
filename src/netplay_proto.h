@@ -16,7 +16,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#define NP_PROTO_VERSION 7
+#define NP_PROTO_VERSION 8
 #define NP_DEFAULT_PORT 27620
 #define NP_MAX_PAYLOAD 8192   /* (a reliable frame's size at most) */
 #define NP_HEADER 3
@@ -40,7 +40,8 @@ enum {
     NP_LEAVE = 10,    /* c->s: no payload */
     NP_KEY = 11,      /* in the clear, first: c->s u16 version, public key[32]; s->c public key[32] */
     NP_CREATE_ASK = 12,   /* s->c: lobby[NP_NAME]: no such lobby, make it? */
-    NP_CREATE = 13,   /* c->s: lobby[NP_NAME], verifier[32] (the JOIN's proof is checked against it) */
+    NP_CREATE = 13,   /* c->s: lobby[NP_NAME], verifier[32] (the JOIN's proof is checked against it), NpRules (the lobby's, its
+                         maker's choice, for its whole life) */
     NP_SCENE = 14,    /* c->s: u32 scene (np_scene_id of the map's name; 0 none: the title, a load), when it changes */
     NP_AUDIENCE = 15, /* s->c: u32 bits of the player ids in your scene (bit 1 << id), when it changes. None: send no poses */
     NP_MOTION = 16,   /* c->s: NpMotion, then what changed in the animation (the game's netplay_anim.h), nothing when
@@ -49,10 +50,17 @@ enum {
     NP_EVENT = 17,    /* c->s: u16 kind (NP_EV_*), data; s->c: u8 sender, u16 kind, data. Relayed to the lobby's others, or
                          as its kind says */
     NP_SAVE = 18,     /* c->s: save items (NP_SV_*: u8 kind, then its data), NP_SAVE_BATCH bytes at most; s->c: u8 sender
-                         (NP_SERVER_ID), items. The lobby's shared save is what its players' items add up to: the server keeps
-                         each flag and key once, and each quest's furthest step, gives the others only what is new to it, and a
-                         joiner all of it. An item is named by the game's own hash of its name: a list of another game build
-                         shares what both know */
+                         (NP_SERVER_ID), items. The lobby's save is its first save's (NP_SAVE_ASK), then its players' changes:
+                         each flag and key once, each quest's furthest step, each count the sum of the changes, each value the
+                         last one set; the others get only what is new. An item is named by the game's own hash of its name: a
+                         list of another game build shares what both know */
+    NP_RULES = 21,    /* s->c: NpRules, the lobby's, right after JOINED */
+    NP_SAVE_ASK = 22, /* c->s: no payload: our save is loaded. Answered with NP_SAVE_STATE: SEED when the lobby has no save yet
+                         (and nobody is giving it one: else once they have), or the lobby's whole save then ALL. Save items
+                         reach a player, and are taken from one, only from then on */
+    NP_SAVE_STATE = 23,   /* s->c: u8 NP_SAVE_SEED (send your whole save, then NP_SAVE_SEEDED) or NP_SAVE_ALL (the lobby's whole
+                         save is sent: make yours the same, the progress past the lobby's taken back too, then send changes) */
+    NP_SAVE_SEEDED = 24,  /* c->s: no payload: the seeder's whole save is sent */
     NP_APPEAR = 20,   /* c->s: NpAppear, then its sections; s->c: u8 sender, the same. How the player looks (body, hero, gear,
                          colours): sent when it changes and on joining; the server keeps each player's last and gives every
                          one to whoever joins, and relays it to the whole lobby (not by scene: everyone keeps it) */
@@ -120,10 +128,24 @@ enum {
     NP_SV_KEY = 2,    /* u64 a Bool64bitKey: opened for good (a chest) */
     NP_SV_DOWN = 3,   /* u32 a Bool's name hash: lowered (progress that goes down: Mido stops blocking) */
     NP_SV_STEP = 4,   /* u32 a quest Enum's name hash, u8 its step (its value's place in the quest's order): the furthest kept */
+    NP_SV_ADD = 5,    /* c->s: u32 an Int's name hash, i32 a change to it (a seeder's: its value) */
+    NP_SV_COUNT = 6,  /* s->c: u32 an Int's name hash, i32 its value now: the lobby's changes added up (to the sender too) */
+    NP_SV_SET = 7,    /* u32 a value's name hash (an Int's, an Enum's), u32 the value: the last one set kept */
 };
+enum { NP_SAVE_SEED = 1, NP_SAVE_ALL = 2 };
 /* an item's size, its kind's byte with it; 0 no such kind */
 static inline size_t np_sv_size(uint8_t kind) {
-    return kind == NP_SV_FLAG || kind == NP_SV_DOWN ? 5 : kind == NP_SV_KEY ? 9 : kind == NP_SV_STEP ? 6 : 0;
+    return kind == NP_SV_FLAG || kind == NP_SV_DOWN ? 5 : kind == NP_SV_KEY ? 9 : kind == NP_SV_STEP ? 6
+         : kind >= NP_SV_ADD && kind <= NP_SV_SET ? 9 : 0;
 }
+
+/* a lobby's rules, its maker's (NP_CREATE), kept while it lives */
+typedef struct {
+    uint8_t version;   /* (1) */
+    uint8_t type;      /* NP_LOBBY_* */
+    uint16_t sync;     /* NP_SYNC_*: what is shared beyond the progress */
+} NpRules;
+enum { NP_LOBBY_VANILLA = 0, NP_LOBBY_RANDOMIZER = 1 };
+enum { NP_SYNC_AMMO = 1, NP_SYNC_BOTTLES = 2, NP_SYNC_MASKS = 4, NP_SYNC_RUPEES = 8 };
 
 #endif

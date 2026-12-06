@@ -11,10 +11,13 @@
                                                      gear is printed as heard; stdin (not on Windows), a line each, gives it
                                                      its own instead: "off KIND", "on KIND NAME" (an equip slot kind and its
                                                      actor), "age 0|1"; "copy" theirs again from their next change
-     test-client save LOBBY PASSWORD [item...] [-- host port]   the lobby's shared save: joins, sends the items given
-                                                     (f:HASH a flag up, k:KEY a key opened, d:HASH a flag lowered, s:HASH:STEP a
-                                                     quest's step; hashes the game's own of the names), then for 3 s counts the
-                                                     lobby's (TEST_CLIENT_ITEMS=1: each one) */
+     test-client save LOBBY PASSWORD [item...] [-- host port]   the lobby's save: joins (TEST_CLIENT_SYNC: a lobby it makes
+                                                     syncs those NP_SYNC_* bits), asks for the save and counts it
+                                                     (TEST_CLIENT_ITEMS=1: each item), sends the items given (f:HASH a flag up,
+                                                     k:KEY a key opened, d:HASH a flag lowered, s:HASH:STEP a quest's step,
+                                                     a:HASH:CHANGE a count's change, v:HASH:VALUE a value; hashes the game's own
+                                                     of the names; as the seed when the lobby had none), then for 2 s prints what
+                                                     comes back */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -139,21 +142,54 @@ static void hello(Client *c, const char *name) {
     CHECK(recv_frame(c, 3000, &t, &pl, &n) && t == NP_WELCOME, "WELCOME");
 }
 
-/* JOIN (and CREATE when asked): the frame that ends it (JOINED or ERROR), its payload in frame_buf */
+/* the rules a lobby this client makes gets (TEST_CLIENT_SYNC: NP_SYNC_* bits); the rules of the lobby last joined */
+static NpRules make_rules = {1, NP_LOBBY_VANILLA, 0}, joined_rules;
+
+/* JOIN (and CREATE when asked): the frame that ends it (JOINED or ERROR), its payload in frame_buf; the lobby's rules after
+   JOINED taken (joined_rules) */
 static uint8_t join(Client *c, const char *lobby, const char *password, size_t *size) {
-    uint8_t verifier[32], p[NP_NAME + 32] = {0}, t, *pl;
+    uint8_t verifier[32], p[NP_NAME + 32 + sizeof(NpRules)] = {0}, t, *pl;
     CHECK(np_verifier(verifier, lobby, password), "verifier");
     memcpy(p, lobby, strlen(lobby));
     np_proof(p + NP_NAME, verifier, c->ses.transcript);
-    send_frame(c, NP_JOIN, p, sizeof p);
+    send_frame(c, NP_JOIN, p, NP_NAME + 32);
     CHECK(recv_frame(c, 3000, &t, &pl, size), "an answer to JOIN");
     if (t == NP_CREATE_ASK) {
-        memcpy(p + NP_NAME, verifier, 32);
+        if (getenv("TEST_CLIENT_SYNC")) make_rules.sync = (uint16_t)strtoul(getenv("TEST_CLIENT_SYNC"), NULL, 0);
+        memcpy(p + NP_NAME, verifier, 32), memcpy(p + NP_NAME + 32, &make_rules, sizeof make_rules);
         send_frame(c, NP_CREATE, p, sizeof p);
         CHECK(recv_frame(c, 3000, &t, &pl, size), "an answer to CREATE");
     }
-    if (t == NP_JOINED) c->id = pl[NP_NAME];
+    if (t == NP_JOINED) {
+        c->id = pl[NP_NAME];
+        static uint8_t joined[NP_MAX_PAYLOAD];
+        const size_t jn = *size;
+        memcpy(joined, pl, jn);
+        uint8_t rt, *rp;
+        size_t rn;
+        CHECK(recv_frame(c, 3000, &rt, &rp, &rn) && rt == NP_RULES && rn == sizeof joined_rules, "the lobby's rules after JOINED");
+        memcpy(&joined_rules, rp, sizeof joined_rules), memcpy(frame_buf, joined, jn), *size = jn;
+    }
     return t;
+}
+
+/* SAVE_ASK, and the lobby's answer: its items (into out, at most cap bytes) up to STATE; the state (SEED or ALL) */
+static int save_ask(Client *c, uint8_t *out, size_t cap, size_t *got) {
+    uint8_t t, *pl;
+    size_t n;
+    *got = 0;
+    send_frame(c, NP_SAVE_ASK, NULL, 0);
+    for (;;) {
+        CHECK(recv_frame(c, 3000, &t, &pl, &n), "the lobby's save state");
+        if (t == NP_SAVE_STATE && n == 1) return pl[0];
+        if (t == NP_SAVE && n > 1 && *got + n - 1 <= cap) memcpy(out + *got, pl + 1, n - 1), *got += n - 1;
+    }
+}
+static int has_item(const uint8_t *items, size_t n, const uint8_t *one, size_t sz) {
+    for (size_t at = 0; at < n; at += np_sv_size(items[at]))
+        if (!np_sv_size(items[at])) return 0;
+        else if (np_sv_size(items[at]) == sz && !memcmp(items + at, one, sz)) return 1;
+    return 0;
 }
 
 static void expect_none(Client *c) {
@@ -177,14 +213,15 @@ static uint32_t audience(Client *c) {   /* (the next frame must be NP_AUDIENCE) 
     return (uint32_t)(pl[0] | pl[1] << 8 | pl[2] << 16 | (uint32_t)pl[3] << 24);
 }
 
-/* a save item put in a buffer (NP_SV_*): its size */
-static size_t item(uint8_t *out, uint8_t kind, uint64_t v, uint8_t step) {
+/* a save item put in a buffer (NP_SV_*: its name, and a step, a change, a count or a value): its size */
+static size_t item(uint8_t *out, uint8_t kind, uint64_t name, uint32_t value) {
     out[0] = kind;
-    if (kind == NP_SV_KEY) memcpy(out + 1, &v, 8);
+    if (kind == NP_SV_KEY) memcpy(out + 1, &name, 8);
     else {
-        const uint32_t h = (uint32_t)v;
+        const uint32_t h = (uint32_t)name;
         memcpy(out + 1, &h, 4);
-        if (kind == NP_SV_STEP) out[5] = step;
+        if (kind == NP_SV_STEP) out[5] = (uint8_t)value;
+        else if (np_sv_size(kind) == 9) memcpy(out + 5, &value, 4);
     }
     return np_sv_size(kind);
 }
@@ -226,31 +263,53 @@ static int smoke(void) {
     CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_APPEAR && pl[0] == 2 && n == 1 + sizeof child && pl[2] == 1, "an appearance relayed");
     expect_none(&b);
 
-    uint8_t sv[64], want_sv[64];   /* (save items: a flag and a quest's step to the other; known ones and a step back to nobody; the
-                                     furthest step and a key to the other again) */
-    size_t sn = item(sv, NP_SV_FLAG, 0x11111111, 0);
-    sn += item(sv + sn, NP_SV_STEP, 0x22222222, 3);
-    send_frame(&a, NP_SAVE, sv, sn);
-    CHECK(recv_frame(&b, 3000, &t, &pl, &n) && t == NP_SAVE && pl[0] == NP_SERVER_ID && n == 1 + sn && !memcmp(pl + 1, sv, sn), "save items to the other");
-    expect_none(&a);
+    /* (the save: Amber asks first and seeds it; Tyler, asking meanwhile, waits and then gets it whole) */
+    static uint8_t got[1 << 16];
+    size_t gn, sn;
+    uint8_t sv[64], one[16];
+    CHECK(save_ask(&a, got, sizeof got, &gn) == NP_SAVE_SEED && !gn, "the first to ask seeds the lobby's save");
+    send_frame(&b, NP_SAVE_ASK, NULL, 0);
+    expect_none(&b);   /* (waiting for Amber's) */
     sn = item(sv, NP_SV_FLAG, 0x11111111, 0);
+    sn += item(sv + sn, NP_SV_STEP, 0x22222222, 3);
+    sn += item(sv + sn, NP_SV_ADD, 0x33333333, 5);
+    sn += item(sv + sn, NP_SV_SET, 0x44444444, 7);
+    send_frame(&a, NP_SAVE, sv, sn);
+    expect_none(&b);
+    send_frame(&a, NP_SAVE_SEEDED, NULL, 0);
+    gn = 0;
+    for (;;) {
+        CHECK(recv_frame(&b, 3000, &t, &pl, &n), "the seeded save to the one waiting");
+        if (t == NP_SAVE_STATE) break;
+        if (t == NP_SAVE) memcpy(got + gn, pl + 1, n - 1), gn += n - 1;
+    }
+    CHECK(pl[0] == NP_SAVE_ALL, "ALL after it");
+    CHECK(has_item(got, gn, one, item(one, NP_SV_FLAG, 0x11111111, 0)) && has_item(got, gn, one, item(one, NP_SV_STEP, 0x22222222, 3)) &&
+          has_item(got, gn, one, item(one, NP_SV_COUNT, 0x33333333, 5)) && has_item(got, gn, one, item(one, NP_SV_SET, 0x44444444, 7)),
+          "the seeder's flag, step, count and value");
+    expect_none(&a);
+    sn = item(sv, NP_SV_FLAG, 0x11111111, 0);   /* (known, and a step back: nobody told) */
     sn += item(sv + sn, NP_SV_STEP, 0x22222222, 2);
     send_frame(&b, NP_SAVE, sv, sn);
     expect_none(&a), expect_none(&b);
+    sn = item(sv, NP_SV_ADD, 0x33333333, 2);   /* (a change: its sum to everyone, the sender too) */
+    send_frame(&b, NP_SAVE, sv, sn);
+    sn = item(sv, NP_SV_COUNT, 0x33333333, 7);
+    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_SAVE && n == 1 + sn && !memcmp(pl + 1, sv, sn), "a count's sum to the other");
+    CHECK(recv_frame(&b, 3000, &t, &pl, &n) && t == NP_SAVE && n == 1 + sn && !memcmp(pl + 1, sv, sn), "and to the sender");
     sn = item(sv, NP_SV_STEP, 0x22222222, 5);
     sn += item(sv + sn, NP_SV_KEY, 0x123456789abcULL, 0);
+    sn += item(sv + sn, NP_SV_SET, 0x44444444, 9);
     send_frame(&b, NP_SAVE, sv, sn);
-    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_SAVE && n == 1 + sn && !memcmp(pl + 1, sv, sn), "a further step and a key");
+    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_SAVE && n == 1 + sn && !memcmp(pl + 1, sv, sn), "a further step, a key, a new value");
     expect_none(&b);
-    size_t wn = item(want_sv, NP_SV_FLAG, 0x11111111, 0);
-    wn += item(want_sv + wn, NP_SV_KEY, 0x123456789abcULL, 0);
-    wn += item(want_sv + wn, NP_SV_STEP, 0x22222222, 5);
 
     connect_to(&late), hello(&late, "Late");
     CHECK(join(&late, "hyrule", "a long secret", &n) == NP_JOINED && frame_buf[NP_NAME + 1] == 2, "a late joiner");
     CHECK(recv_frame(&late, 3000, &t, &pl, &n) && t == NP_APPEAR && pl[0] == 2 && pl[2] == 1, "the late joiner gets the kept appearance");
-    CHECK(recv_frame(&late, 3000, &t, &pl, &n) && t == NP_SAVE && n == 1 + wn && !memcmp(pl + 1, want_sv, wn),
-          "the late joiner gets the save");
+    CHECK(save_ask(&late, got, sizeof got, &gn) == NP_SAVE_ALL && has_item(got, gn, one, item(one, NP_SV_STEP, 0x22222222, 5)) &&
+          has_item(got, gn, one, item(one, NP_SV_COUNT, 0x33333333, 7)) && has_item(got, gn, one, item(one, NP_SV_SET, 0x44444444, 9)) &&
+          has_item(got, gn, one, item(one, NP_SV_KEY, 0x123456789abcULL, 0)), "the late joiner gets the save as it is now");
 
     const uint8_t stamp[4] = {1, 2, 3, 4};
     send_frame(&b, NP_PING, stamp, 4);
@@ -422,19 +481,40 @@ static int peer(const char *lobby, const char *password, const char *map, int se
     return 0;
 }
 
-/* save mode's items: f:HASH a flag up, k:KEY a key opened, d:HASH a flag lowered, s:HASH:STEP a quest's step */
+/* save mode's items: f:HASH a flag up, k:KEY a key opened, d:HASH a flag lowered, s:HASH:STEP a quest's step, a:HASH:CHANGE
+   a count's change (a seeder's: its value), v:HASH:VALUE a value */
+static void print_items(const uint8_t *p, size_t n, unsigned got[8], int show) {
+    static const char *const names[] = {"", "flag", "key", "down", "step", "add", "count", "value"};
+    for (size_t at = 0; at < n;) {
+        const uint8_t kind = p[at];
+        const size_t sz = np_sv_size(kind);
+        if (!sz || at + sz > n) break;
+        got[kind]++;
+        if (show) {
+            uint64_t v = 0;
+            uint32_t x = 0;
+            memcpy(&v, p + at + 1, kind == NP_SV_KEY ? 8 : 4);
+            if (kind == NP_SV_STEP) x = p[at + 5];
+            else if (sz == 9 && kind != NP_SV_KEY) memcpy(&x, p + at + 5, 4);
+            if (kind == NP_SV_STEP || kind >= NP_SV_ADD) printf("%s 0x%08llx %d\n", names[kind], (unsigned long long)v, (int)x);
+            else printf("%s 0x%llx\n", names[kind], (unsigned long long)v);
+        }
+        at += sz;
+    }
+}
 static int save_mode(const char *lobby, const char *password, int count, char **items) {
     uint8_t sv[NP_SAVE_BATCH];
     size_t sn = 0;
     for (int i = 0; i < count; i++) {
         const char *x = items[i];
-        const uint8_t kind = x[0] == 'f' ? NP_SV_FLAG : x[0] == 'k' ? NP_SV_KEY : x[0] == 'd' ? NP_SV_DOWN : x[0] == 's' ? NP_SV_STEP : 0;
-        CHECK(kind && x[1] == ':' && sn + np_sv_size(kind) <= sizeof sv, "an item: f:HASH, k:KEY, d:HASH or s:HASH:STEP");
+        const uint8_t kind = x[0] == 'f' ? NP_SV_FLAG : x[0] == 'k' ? NP_SV_KEY : x[0] == 'd' ? NP_SV_DOWN : x[0] == 's' ? NP_SV_STEP
+                           : x[0] == 'a' ? NP_SV_ADD : x[0] == 'v' ? NP_SV_SET : 0;
+        CHECK(kind && x[1] == ':' && sn + np_sv_size(kind) <= sizeof sv, "an item: f:HASH, k:KEY, d:HASH, s:HASH:STEP, a:HASH:CHANGE, v:HASH:VALUE");
         char *end;
         const uint64_t v = strtoull(x + 2, &end, 0);
-        const unsigned step = kind == NP_SV_STEP && *end == ':' ? (unsigned)strtoul(end + 1, NULL, 0) : 0;
-        CHECK(kind != NP_SV_STEP || (step > 0 && step < 256), "a step from 1 to 255");
-        sn += item(sv + sn, kind, v, (uint8_t)step);
+        const long val = (kind == NP_SV_STEP || kind >= NP_SV_ADD) && *end == ':' ? strtol(end + 1, NULL, 0) : 0;
+        CHECK(kind != NP_SV_STEP || (val > 0 && val < 256), "a step from 1 to 255");
+        sn += item(sv + sn, kind, v, (uint32_t)val);
     }
     Client c;
     uint8_t t, *pl;
@@ -444,29 +524,21 @@ static int save_mode(const char *lobby, const char *password, int count, char **
         printf("refused: %.*s\n", (int)(n > 1 ? n - 1 : 0), (const char *)frame_buf + 1);
         return 1;
     }
-    if (sn) send_frame(&c, NP_SAVE, sv, sn), printf("sent %d items\n", count);
-    static const char *const names[] = {"", "flag", "key", "down", "step"};
-    unsigned got[5] = {0}, frames = 0;
+    printf("lobby rules: %s, sync %#x\n", joined_rules.type == NP_LOBBY_RANDOMIZER ? "randomizer" : "vanilla", joined_rules.sync);
+    static uint8_t got[1 << 20];
+    size_t gn;
+    const int state = save_ask(&c, got, sizeof got, &gn);
+    unsigned counts[8] = {0};
     const int show = getenv("TEST_CLIENT_ITEMS") != NULL;
-    for (long long end = now_ms() + 3000; now_ms() < end;)
+    print_items(got, gn, counts, show);
+    printf("the lobby's save: %s; %u flags up, %u keys, %u flags down, %u quests, %u counts, %u values\n",
+           state == NP_SAVE_SEED ? "none yet (we seed it)" : "whole", counts[1], counts[2], counts[3], counts[4], counts[6], counts[7]);
+    if (sn) send_frame(&c, NP_SAVE, sv, sn), printf("sent %d items\n", count);
+    if (state == NP_SAVE_SEED) send_frame(&c, NP_SAVE_SEEDED, NULL, 0);
+    memset(counts, 0, sizeof counts);
+    for (long long end = now_ms() + 2000; now_ms() < end;)
         while (recv_frame(&c, 10, &t, &pl, &n))
-            if (t == NP_SAVE && n >= 1) {
-                frames++;
-                for (size_t at = 1; at < n;) {
-                    const uint8_t kind = pl[at];
-                    const size_t sz = np_sv_size(kind);
-                    if (!sz || at + sz > n) break;
-                    got[kind]++;
-                    if (show) {
-                        uint64_t v = 0;
-                        memcpy(&v, pl + at + 1, kind == NP_SV_KEY ? 8 : 4);
-                        if (kind == NP_SV_STEP) printf("step 0x%08llx %u\n", (unsigned long long)v, pl[at + 5]);
-                        else printf("%s 0x%llx\n", names[kind], (unsigned long long)v);
-                    }
-                    at += sz;
-                }
-            }
-    printf("the lobby's save: %u flags up, %u keys, %u flags down, %u quests (%u frames)\n", got[1], got[2], got[3], got[4], frames);
+            if (t == NP_SAVE && n >= 1) print_items(pl + 1, n - 1, counts, 1);
     send_frame(&c, NP_LEAVE, NULL, 0);
     return 0;
 }
@@ -498,6 +570,6 @@ int main(int argc, char **argv) {
         return save_mode(argv[2], argv[3], nb, argv + 4);
     }
     fprintf(stderr, "usage: %s smoke [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port] | save LOBBY PASSWORD "
-                    "[f:HASH|k:KEY|d:HASH|s:HASH:STEP...] [-- host port]\n", argv[0]);
+                    "[f:HASH|k:KEY|d:HASH|s:HASH:STEP|a:HASH:CHANGE|v:HASH:VALUE...] [-- host port]\n", argv[0]);
     return 2;
 }
