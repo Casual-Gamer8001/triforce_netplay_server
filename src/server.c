@@ -9,7 +9,9 @@
    the lobby's whole save then ALL, and makes theirs the same. Then SAVE items (flags up, keys, flags lowered, quests'
    steps, counts' changes, values) are kept by the lobby, each once (a step: the furthest; a count: the changes summed; a
    value: the last), and only what is new goes to the others in the save (a count: to everyone, as its sum). A lobby's
-   rules (CREATE's) go to each who joins. Every frame is checked for its size and its state; a connection over its byte rate is closed.
+   rules (CREATE's) go to each who joins. The enemies of each map (NP_EV_OBJ_*): one owner each, picked here, whose samples and
+   removals go to the map's others and to whom the hits on copies go; the dead kept for whoever comes in (below). Every frame is
+   checked for its size and its state; a connection over its byte rate is closed.
 
    Usage: triforce-coop-server [--port N] [--bind ADDR] [--max-lobbies N] */
 #ifdef _WIN32
@@ -68,6 +70,10 @@ typedef struct {
     uint32_t scene, audience;           /* (its scene, 0 none; the audience it was last told) */
     uint8_t appear[NP_APPEAR_MAX];      /* (its look as it last sent it: given to whoever joins) */
     int save;                           /* (0 not asked; 1 waiting for the seeder; 2 seeding; 3 in the save) */
+    uint8_t variant, status;            /* (its map's variant of the scene's place and its NP_PLAYER_*, as its enemies' HERE says) */
+    long long paused_at, dead_at;       /* (since when it is paused, dead: 0 not) */
+    float pos[3];                       /* (where its Link is, as its last motion said, and when: the enemies' nearest player) */
+    long long pos_at;
     size_t appear_n;
     size_t in_n;
     uint8_t *out;
@@ -131,6 +137,36 @@ static int set_put(Set *s, uint64_t key, uint32_t v, int how, uint32_t *now) {
 static int set_of(uint8_t kind) { return kind == NP_SV_ADD || kind == NP_SV_COUNT ? 4 : kind == NP_SV_SET ? 5 : kind - 1; }
 static int merge_of(uint8_t kind) { return kind == NP_SV_STEP ? SET_MAX : kind == NP_SV_ADD ? SET_ADD : kind == NP_SV_SET ? SET_LAST : SET_ONCE; }
 
+/* an enemy of a lobby's map (NP_EV_OBJ_*) */
+typedef struct {
+    uint64_t key;
+    uint8_t kind, maker, variant, removed;
+    uint32_t scene;
+    uint32_t here;                      /* (the players whose game has it: bit 1 << id) */
+    uint8_t owner, prev_owner;          /* (0 none) */
+    uint16_t epoch;
+    long long changed_at, fight_until;  /* (its last change of owner; its fight lasts until) */
+    long long gave_up[NP_MAX_PLAYERS + 1];   /* (when each player last handed it over) */
+    uint8_t cand, ask_to;               /* (the nearer player waited on, and since; the hand-over asked, and when) */
+    long long cand_since, ask_at;
+    int32_t ask_hits;                   /* (the life the hits passed on since the ask took) */
+    int32_t hit_base, hit_sum;          /* (the life before this second's hits, and their sum) */
+    long long hit_at;
+    int has_pose;
+    NpObjPose pose;                     /* (its owner's last sample) */
+} Obj;
+/* a lobby map's enemy killed, kept while anyone is in its scene: given to whoever lists it and did not see it die; one who saw it
+   die and dropped it, listing it again, has it back (it came back) */
+typedef struct {
+    uint64_t key;
+    uint8_t kind, maker, variant, by;
+    uint32_t scene;
+    uint32_t witness, listing;          /* (who saw it die; who of them lists it still) */
+    float at[3];
+} Dead;
+#define OBJS_MOST 4096   /* (a lobby's enemies at most) */
+#define DEAD_MOST 1024   /* (and its dead) */
+
 typedef struct {
     int used;
     char name[NP_NAME + 1];
@@ -138,6 +174,10 @@ typedef struct {
     Set save[6];   /* (flags up, keys, flags lowered, steps, counts, values: set_of) */
     NpRules rules;
     int seeded;    /* (its save given by its first: then the others' made the same) */
+    Obj *objs;     /* (its maps' enemies) */
+    uint32_t objs_n, objs_cap;
+    Dead *dead;
+    uint32_t dead_n, dead_cap;
 } Lobby;
 
 static Conn conns[MAX_CONNS];
@@ -244,7 +284,415 @@ static void audiences(int l) {
 
 static void lobby_free(int l) {
     for (int k = 0; k < 6; k++) free(lobbies[l].save[k].k), free(lobbies[l].save[k].v);
+    free(lobbies[l].objs), free(lobbies[l].dead);
     memset(&lobbies[l], 0, sizeof lobbies[l]);
+}
+
+/* ---- the enemies (NP_EV_OBJ_*), as Squadala's server runs them (github.com/daurosk/oot-remake-multiplayer, server/session.cpp:
+   on_object_present, change_owner, run_ownership, on_damage, dead_for; GPL-3.0-or-later): each enemy of a map has one owner,
+   whose game runs it; the first game to have it owns it (epoch 0), and each change of owner raises the epoch. Samples and
+   removals are taken only from the owner at its epoch and go to the map's others; hits on copies go to the owner alone. The
+   owner is asked to hand one over (its STATE, or its last sample after 500 ms) when it is no fit owner (loading, paused 6 s, dead
+   10 s; in a fight dead at all or paused 2 s), when a player 10 m nearer has stood so 3 s (not in a fight, nor within 5 s of the
+   last change), or when a player near hits it; never back to one who gave it up in the last 15 s, nor within 15 s of a change
+   while its owner is within 20 m. A fight lasts 12 s from its last sign. A player's place is its last motion's (5 s at most) */
+#define FIGHT_MS 12000
+static uint32_t here_seq;   /* (each HERE's mark on what it lists) */
+static uint32_t marks[OBJS_MOST];
+
+static int in_map(const Conn *c, int l, uint32_t scene, uint8_t variant) {
+    return c->state == 3 && c->lobby == l && c->scene == scene && c->variant == variant;
+}
+static Conn *player(int l, uint8_t id) {
+    for (int i = 0; id && i < MAX_CONNS; i++)
+        if (conns[i].state == 3 && conns[i].lobby == l && conns[i].id == id) return &conns[i];
+    return NULL;
+}
+/* an enemies' event to one player: its kind, the map, n entries of the kind's size */
+static void objs_send(Conn *c, uint8_t from, unsigned kind, uint32_t scene, uint8_t variant, const void *entries, size_t n) {
+    static uint8_t m[NP_MAX_PAYLOAD];
+    const size_t e = np_obj_entry(kind);
+    NpObjs h;
+    memset(&h, 0, sizeof h);
+    h.scene = scene, h.variant = variant, h.version = 1, h.count = (uint16_t)n;
+    m[0] = (uint8_t)kind, m[1] = (uint8_t)(kind >> 8), memcpy(m + 2, &h, sizeof h), memcpy(m + 2 + sizeof h, entries, n * e);
+    send_frame(c, NP_EVENT, &from, 1, m, 2 + sizeof h + n * e);
+}
+static NpObj obj_entry(const Obj *o, uint8_t who) {
+    NpObj e;
+    memset(&e, 0, sizeof e);
+    e.key = o->key, e.kind = o->kind, e.maker = o->maker, e.epoch = o->epoch, e.who = who;
+    return e;
+}
+static int obj_find(const Lobby *lb, uint32_t scene, uint8_t variant, const NpObj *e) {
+    for (uint32_t i = 0; i < lb->objs_n; i++) {
+        const Obj *o = &lb->objs[i];
+        if (o->key == e->key && o->kind == e->kind && o->maker == e->maker && o->scene == scene && o->variant == variant) return (int)i;
+    }
+    return -1;
+}
+static Dead *dead_find(Lobby *lb, uint32_t scene, uint8_t variant, const NpObj *e) {
+    for (uint32_t i = 0; i < lb->dead_n; i++) {
+        Dead *d = &lb->dead[i];
+        if (d->key == e->key && d->kind == e->kind && d->maker == e->maker && d->scene == scene && d->variant == variant) return d;
+    }
+    return NULL;
+}
+static float obj_dist(const Conn *c, const Obj *o, long long now) {   /* (metres from that player's Link; -1 not known) */
+    if (!c || !o->has_pose || !c->pos_at || now - c->pos_at > 5000) return -1;
+    const float dx = c->pos[0] - o->pose.pos[0], dy = c->pos[1] - o->pose.pos[1], dz = c->pos[2] - o->pose.pos[2];
+    return sqrtf(dx * dx + dy * dy + dz * dz);
+}
+static int busy(const Conn *c) { return !c->scene || c->paused_at || c->dead_at; }
+/* (whether a player may run it: in its map and having it, not paused 6 s nor dead 10 s; in a fight not dead at all, nor paused 2 s) */
+static int fit(const Conn *c, const Obj *o, long long now, int fight) {
+    if (!c || !in_map(c, c->lobby, o->scene, o->variant) || !(o->here & (1u << c->id))) return 0;
+    if (c->paused_at && now - c->paused_at >= (fight ? 2000 : 6000)) return 0;
+    return !(c->dead_at && (fight || now - c->dead_at >= 10000));
+}
+/* (the next owner but its owner: the fit ones alone or any who has it; known places first, then the nearest, then the lowest id) */
+static uint8_t best_other(int l, const Obj *o, long long now, int fit_only) {
+    uint8_t best = 0;
+    float bd = 0;
+    for (int i = 0; i < MAX_CONNS; i++) {
+        const Conn *c = &conns[i];
+        if (!in_map(c, l, o->scene, o->variant) || c->id == o->owner || !(o->here & (1u << c->id))) continue;
+        if (fit_only && !fit(c, o, now, now < o->fight_until)) continue;
+        const float d = obj_dist(c, o, now);
+        const int better = !best || (d >= 0 && bd < 0) || (d >= 0 && bd >= 0 && (d < bd || (d == bd && c->id < best))) ||
+                           (d < 0 && bd < 0 && c->id < best);
+        if (better) best = c->id, bd = d;
+    }
+    return best;
+}
+static int back_soon(int l, const Obj *o, uint8_t to, long long now) {   /* (no hand-over back so soon) */
+    if (o->gave_up[to] && now - o->gave_up[to] < 15000) return 1;
+    if (!o->changed_at || now - o->changed_at >= 15000) return 0;
+    const float d = obj_dist(player(l, o->owner), o, now);
+    return d >= 0 && d <= 20;
+}
+static void announce(int l, const Obj *o) {   /* (its owner, to everyone in its map) */
+    const NpObj e = obj_entry(o, o->owner);
+    for (int i = 0; i < MAX_CONNS; i++)
+        if (in_map(&conns[i], l, o->scene, o->variant)) objs_send(&conns[i], NP_SERVER_ID, NP_EV_OBJ_OWNER, o->scene, o->variant, &e, 1);
+}
+/* (the only change of owner: the epoch up; the new owner given how it is, then everyone told) */
+static void change_owner(int l, Obj *o, uint8_t next, const NpObjPose *state, long long now) {
+    o->prev_owner = o->owner;
+    if (o->owner) o->gave_up[o->owner] = now;
+    if (next) o->gave_up[next] = 0;
+    o->owner = next, o->epoch++, o->changed_at = now, o->cand = 0, o->ask_to = 0;
+    if (state) o->pose = *state, o->has_pose = 1;
+    Conn *n = player(l, next);
+    if (n && o->has_pose) {
+        uint8_t e[sizeof(NpObj) + sizeof(NpObjPose)];
+        const NpObj id = obj_entry(o, o->prev_owner);
+        memcpy(e, &id, sizeof id), memcpy(e + sizeof id, &o->pose, sizeof o->pose);
+        objs_send(n, NP_SERVER_ID, NP_EV_OBJ_STATE, o->scene, o->variant, e, 1);
+    }
+    announce(l, o);
+}
+static void ask(int l, Obj *o, uint8_t to, long long now) {   /* (its owner asked to hand it over, at its epoch) */
+    Conn *own = player(l, o->owner);
+    if (!own) return;
+    o->ask_to = to, o->ask_at = now, o->ask_hits = 0, o->cand = 0;
+    const NpObj e = obj_entry(o, to);
+    objs_send(own, NP_SERVER_ID, NP_EV_OBJ_ASK, o->scene, o->variant, &e, 1);
+}
+/* (an ask answered, or 500 ms on: handed over with that state, or the last sample, less the hits since the ask; not when the one
+   asked for has it no more) */
+static void finish_ask(int l, Obj *o, const NpObjPose *state, long long now) {
+    const uint8_t to = o->ask_to;
+    o->ask_to = 0;
+    const Conn *t = player(l, to);
+    if (!t || !in_map(t, l, o->scene, o->variant) || !(o->here & (1u << to))) return;
+    if (!state && !o->has_pose) {
+        change_owner(l, o, to, NULL, now);
+        return;
+    }
+    NpObjPose p = state ? *state : o->pose;
+    p.life = p.life > o->ask_hits ? p.life - o->ask_hits : 0;
+    if (o->hit_at && now - o->hit_at <= 1000 && p.life > o->hit_base - o->hit_sum) p.life = o->hit_base > o->hit_sum ? o->hit_base - o->hit_sum : 0;
+    change_owner(l, o, to, &p, now);
+}
+static void obj_forget(Lobby *lb, uint32_t i) {
+    lb->objs[i] = lb->objs[lb->objs_n - 1], marks[i] = marks[lb->objs_n - 1], lb->objs_n--;
+}
+/* (a player's game has it no more: its owner's goes to the best other, at once; nobody's: forgotten) */
+static void drop_presence(int l, uint32_t i, uint8_t id, long long now) {
+    Lobby *lb = &lobbies[l];
+    Obj *o = &lb->objs[i];
+    o->here &= ~(1u << id);
+    if (o->cand == id) o->cand = 0;
+    if (o->ask_to == id) o->ask_to = 0;
+    if (!o->here) {
+        obj_forget(lb, i);
+        return;
+    }
+    if (o->owner != id) return;
+    uint8_t next = best_other(l, o, now, 1);
+    if (!next) next = best_other(l, o, now, 0);
+    change_owner(l, o, next, NULL, now);
+}
+/* (the dead of the scenes nobody in the lobby is in any more forgotten, as the game forgets them at the map's next load) */
+static void dead_forget(int l) {
+    Lobby *lb = &lobbies[l];
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < lb->dead_n; i++) {
+        int here = 0;
+        for (int k = 0; k < MAX_CONNS && !here; k++) here = conns[k].state == 3 && conns[k].lobby == l && conns[k].scene == lb->dead[i].scene;
+        if (here) lb->dead[w++] = lb->dead[i];
+    }
+    lb->dead_n = w;
+}
+/* (a player out of its map: a load, another scene, gone: what it had, it has no more) */
+static void objs_left(Conn *c, long long now) {
+    if (c->state != 3) return;
+    Lobby *lb = &lobbies[c->lobby];
+    const uint32_t bit = 1u << c->id;
+    for (uint32_t i = lb->objs_n; i-- > 0;)
+        if (lb->objs[i].here & bit) drop_presence(c->lobby, i, c->id, now);
+    for (uint32_t i = 0; i < lb->dead_n; i++) lb->dead[i].listing &= ~bit;
+}
+
+static void on_obj_here(Conn *c, const NpObjs *h, const NpObj *e, long long now) {
+    const int l = c->lobby;
+    Lobby *lb = &lobbies[l];
+    const uint32_t bit = 1u << c->id;
+    if (!c->scene || h->scene != c->scene) return;   /* (another map's, sent before a load: ours is to come) */
+    c->variant = h->variant, c->status = h->status;
+    c->paused_at = h->status & NP_PLAYER_PAUSED ? (c->paused_at ? c->paused_at : now) : 0;
+    c->dead_at = h->status & NP_PLAYER_DEAD ? (c->dead_at ? c->dead_at : now) : 0;
+    static NpObj tell[OBJS_MOST], fresh[OBJS_MOST], gone[OBJS_MOST];
+    static uint8_t gone_by[OBJS_MOST];
+    size_t nt = 0, nf = 0, ng = 0;
+    here_seq++;
+    for (uint16_t k = 0; k < h->count; k++) {
+        if (e[k].kind != 0) continue;   /* (made ones: to come) */
+        Dead *d = dead_find(lb, h->scene, h->variant, &e[k]);
+        if (d) {
+            if (!(d->witness & bit)) {   /* (killed before it came: dead for it too) */
+                d->witness |= bit, d->listing |= bit;
+                if (ng < OBJS_MOST) gone[ng] = e[k], gone[ng].who = NP_REMOVE_DEAD, gone[ng].epoch = 0, gone_by[ng] = d->by, ng++;
+                continue;
+            }
+            if (d->listing & bit) continue;
+            *d = lb->dead[--lb->dead_n];   /* (one who saw it die and dropped it has it again: it came back) */
+        }
+        int i = obj_find(lb, h->scene, h->variant, &e[k]);
+        if (i < 0) {   /* (new: ours, at epoch 0) */
+            if (lb->objs_n == OBJS_MOST) continue;
+            if (lb->objs_n == lb->objs_cap) {
+                const uint32_t cap = lb->objs_cap ? lb->objs_cap * 2 : 64;
+                Obj *o = realloc(lb->objs, cap * sizeof *o);
+                if (!o) continue;
+                lb->objs = o, lb->objs_cap = cap;
+            }
+            i = (int)lb->objs_n++;
+            Obj *o = &lb->objs[i];
+            memset(o, 0, sizeof *o);
+            o->key = e[k].key, o->kind = e[k].kind, o->maker = e[k].maker, o->scene = h->scene, o->variant = h->variant;
+            o->owner = c->id, o->here = bit;
+            if (e[k].who & (NP_OBJ_IN_FIGHT | NP_OBJ_TARGETING)) o->fight_until = now + FIGHT_MS;
+            marks[i] = here_seq;
+            if (nf < OBJS_MOST) fresh[nf++] = obj_entry(o, o->owner);
+            continue;
+        }
+        Obj *o = &lb->objs[i];
+        marks[i] = here_seq;
+        if (o->owner == c->id && (e[k].who & (NP_OBJ_IN_FIGHT | NP_OBJ_TARGETING)) && o->fight_until < now + FIGHT_MS) o->fight_until = now + FIGHT_MS;
+        if (!(o->here & bit) && nt < OBJS_MOST) tell[nt++] = obj_entry(o, o->owner);
+        o->here |= bit;
+    }
+    for (uint32_t i = lb->objs_n; i-- > 0;)   /* (what it had and has no more) */
+        if ((lb->objs[i].here & bit) && marks[i] != here_seq) drop_presence(l, i, c->id, now);
+    for (uint32_t i = 0; i < lb->dead_n; i++) {   /* (the dead it lists no more) */
+        Dead *d = &lb->dead[i];
+        int listed = 0;
+        for (uint16_t k = 0; k < h->count && !listed && (d->listing & bit); k++)
+            listed = d->key == e[k].key && d->kind == e[k].kind && d->maker == e[k].maker && d->scene == h->scene && d->variant == h->variant;
+        if (!listed) d->listing &= ~bit;
+    }
+    for (size_t at = 0; at < nt; at += NP_OBJS_MOST(NP_EV_OBJ_OWNER)) {   /* (its owners, of what it had not) */
+        const size_t n = nt - at < NP_OBJS_MOST(NP_EV_OBJ_OWNER) ? nt - at : NP_OBJS_MOST(NP_EV_OBJ_OWNER);
+        objs_send(c, NP_SERVER_ID, NP_EV_OBJ_OWNER, h->scene, h->variant, tell + at, n);
+    }
+    for (int j = 0; nf && j < MAX_CONNS; j++)   /* (the new ones' owner, to everyone in the map) */
+        if (in_map(&conns[j], l, h->scene, h->variant))
+            for (size_t at = 0; at < nf; at += NP_OBJS_MOST(NP_EV_OBJ_OWNER)) {
+                const size_t n = nf - at < NP_OBJS_MOST(NP_EV_OBJ_OWNER) ? nf - at : NP_OBJS_MOST(NP_EV_OBJ_OWNER);
+                objs_send(&conns[j], NP_SERVER_ID, NP_EV_OBJ_OWNER, h->scene, h->variant, fresh + at, n);
+            }
+    for (size_t k = 0; k < ng; k++) {   /* (the dead it came too late for) */
+        uint8_t r[sizeof(NpObj) + sizeof(NpObjWhere)];
+        NpObjWhere w;
+        memset(&w, 0, sizeof w);
+        const Dead *d = dead_find(lb, h->scene, h->variant, &gone[k]);
+        if (d) memcpy(w.at, d->at, sizeof w.at);
+        memcpy(r, &gone[k], sizeof(NpObj)), memcpy(r + sizeof(NpObj), &w, sizeof w);
+        objs_send(c, gone_by[k] ? gone_by[k] : NP_SERVER_ID, NP_EV_OBJ_REMOVE, h->scene, h->variant, r, 1);
+    }
+}
+
+static void on_obj_pose(Conn *c, unsigned kind, const NpObjs *h, const uint8_t *p, long long now) {   /* (SAMPLE, STATE) */
+    const int l = c->lobby;
+    Lobby *lb = &lobbies[l];
+    if (!c->scene || h->scene != c->scene || h->variant != c->variant) return;
+    static uint8_t out[NP_MAX_PAYLOAD];
+    const size_t es = np_obj_entry(kind);
+    size_t no = 0;
+    for (uint16_t k = 0; k < h->count; k++) {
+        NpObj e;
+        NpObjPose s;
+        memcpy(&e, p + k * es, sizeof e), memcpy(&s, p + k * es + sizeof e, sizeof s);
+        const int i = obj_find(lb, h->scene, h->variant, &e);
+        if (i < 0) continue;
+        Obj *o = &lb->objs[i];
+        if (o->owner != c->id || e.epoch != o->epoch || o->removed) continue;
+        if ((o->has_pose && s.life != o->pose.life) || (s.state & NP_OBJ_STATE_FIGHT))
+            if (o->fight_until < now + FIGHT_MS) o->fight_until = now + FIGHT_MS;
+        if (kind == NP_EV_OBJ_STATE) {   /* (the owner's answer to an ask) */
+            if (o->ask_to) finish_ask(l, o, &s, now);
+            continue;
+        }
+        o->pose = s, o->has_pose = 1;
+        memcpy(out + no * es, p + k * es, es), no++;
+    }
+    for (int j = 0; no && j < MAX_CONNS; j++)
+        if (&conns[j] != c && in_map(&conns[j], l, h->scene, h->variant)) objs_send(&conns[j], c->id, kind, h->scene, h->variant, out, no);
+}
+
+static void on_obj_remove(Conn *c, const NpObjs *h, const uint8_t *p, long long now) {
+    const int l = c->lobby;
+    Lobby *lb = &lobbies[l];
+    if (!c->scene || h->scene != c->scene || h->variant != c->variant) return;
+    static uint8_t out[NP_MAX_PAYLOAD];
+    const size_t es = np_obj_entry(NP_EV_OBJ_REMOVE);
+    size_t no = 0;
+    for (uint16_t k = 0; k < h->count; k++) {
+        NpObj e;
+        NpObjWhere w;
+        memcpy(&e, p + k * es, sizeof e), memcpy(&w, p + k * es + sizeof e, sizeof w);
+        const int i = obj_find(lb, h->scene, h->variant, &e);
+        if (i < 0) continue;
+        Obj *o = &lb->objs[i];
+        const int late = o->prev_owner == c->id && e.who == NP_REMOVE_DEAD && (uint16_t)(e.epoch + 1) == o->epoch && now - o->changed_at <= 2000;
+        if (o->removed || (!(o->owner == c->id && e.epoch == o->epoch) && !late)) continue;
+        e.epoch = o->epoch;
+        o->removed = 1, o->owner = 0, o->ask_to = 0, o->cand = 0;
+        if (e.who == NP_REMOVE_DEAD && !dead_find(lb, h->scene, h->variant, &e) && lb->dead_n < DEAD_MOST) {
+            if (lb->dead_n == lb->dead_cap) {
+                const uint32_t cap = lb->dead_cap ? lb->dead_cap * 2 : 64;
+                Dead *d = realloc(lb->dead, cap * sizeof *d);
+                if (d) lb->dead = d, lb->dead_cap = cap;
+            }
+            if (lb->dead_n < lb->dead_cap) {
+                Dead *d = &lb->dead[lb->dead_n++];
+                memset(d, 0, sizeof *d);
+                d->key = e.key, d->kind = e.kind, d->maker = e.maker, d->scene = h->scene, d->variant = h->variant, d->by = c->id;
+                d->witness = o->here, d->listing = o->here & ~(1u << c->id);   /* (its killer's game drops it: listing it again, it came back) */
+                memcpy(d->at, w.at, sizeof d->at);
+            }
+        }
+        memcpy(out + no * es, &e, sizeof e), memcpy(out + no * es + sizeof e, &w, sizeof w), no++;
+    }
+    for (int j = 0; no && j < MAX_CONNS; j++)
+        if (&conns[j] != c && in_map(&conns[j], l, h->scene, h->variant)) objs_send(&conns[j], c->id, NP_EV_OBJ_REMOVE, h->scene, h->variant, out, no);
+}
+
+static void on_obj_damage(Conn *c, const NpObjs *h, const uint8_t *p, long long now) {
+    const int l = c->lobby;
+    Lobby *lb = &lobbies[l];
+    if (!c->scene || h->scene != c->scene || h->variant != c->variant) return;
+    const size_t es = np_obj_entry(NP_EV_OBJ_DAMAGE);
+    for (uint16_t k = 0; k < h->count; k++) {
+        NpObj e;
+        NpObjHit hit;
+        memcpy(&e, p + k * es, sizeof e), memcpy(&hit, p + k * es + sizeof e, sizeof hit);
+        const int i = obj_find(lb, h->scene, h->variant, &e);
+        if (i < 0) continue;
+        Obj *o = &lb->objs[i];
+        Conn *own = player(l, o->owner);
+        if (o->removed || !own) continue;
+        if (own == c) {   /* (a hit it took while ours was a copy, before the hand-over: back to it) */
+            const uint16_t older = (uint16_t)(o->epoch - e.epoch);
+            if (older >= 1 && older <= 0x7fff && hit.amount > 0) objs_send(c, c->id, NP_EV_OBJ_DAMAGE, h->scene, h->variant, p + k * es, 1);
+            continue;
+        }
+        objs_send(own, c->id, NP_EV_OBJ_DAMAGE, h->scene, h->variant, p + k * es, 1);
+        if (o->ask_to) o->ask_hits += hit.amount;
+        if (!o->hit_at || now - o->hit_at > 1000) o->hit_base = o->has_pose ? o->pose.life : 0, o->hit_sum = 0;
+        o->hit_sum += hit.amount, o->hit_at = now;
+        if (o->fight_until < now + FIGHT_MS) o->fight_until = now + FIGHT_MS;
+        /* (the hitter near: asked over to it; a stun at once, a hit 10 m nearer than its owner) */
+        if (o->ask_to || !fit(c, o, now, 0) || (o->changed_at && now - o->changed_at < (hit.amount ? 5000 : 1000))) continue;
+        float mine = obj_dist(c, o, now);
+        if (c->pos_at && now - c->pos_at <= 5000 && (hit.at[0] || hit.at[1] || hit.at[2])) {
+            const float dx = c->pos[0] - hit.at[0], dy = c->pos[1] - hit.at[1], dz = c->pos[2] - hit.at[2], d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (mine < 0 || d < mine) mine = d;
+        }
+        const float theirs = obj_dist(own, o, now);
+        if (mine >= 0 && mine <= 30 && (!hit.amount || (theirs >= 0 && mine + 10 <= theirs && !back_soon(l, o, c->id, now)))) ask(l, o, c->id, now);
+    }
+}
+
+/* (4 times a second: asks unanswered for 500 ms finished; unfit owners asked to hand over; the nearer player) */
+static void run_objects(long long now) {
+    for (int l = 0; l < max_lobbies; l++) {
+        Lobby *lb = &lobbies[l];
+        if (!lb->used) continue;
+        for (uint32_t i = 0; i < lb->objs_n; i++) {
+            Obj *o = &lb->objs[i];
+            if (o->removed || !o->owner) continue;
+            if (o->ask_to) {
+                if (now - o->ask_at >= 500) finish_ask(l, o, NULL, now);
+                continue;
+            }
+            const int fight = now < o->fight_until;
+            const Conn *own = player(l, o->owner);
+            if (!fit(own, o, now, fight)) {
+                const uint8_t to = best_other(l, o, now, 1);
+                if (to) ask(l, o, to, now);
+                continue;
+            }
+            if ((o->changed_at && now - o->changed_at < 5000) || fight) continue;
+            const float theirs = obj_dist(own, o, now);
+            uint8_t best = 0;
+            float bd = 0;
+            for (int j = 0; theirs >= 0 && j < MAX_CONNS; j++) {
+                const Conn *c = &conns[j];
+                if (c == own || !fit(c, o, now, 0) || busy(c)) continue;
+                const float mine = obj_dist(c, o, now);
+                if (mine < 0 || mine > 30 || mine + 10 > theirs || !(theirs > 40 || mine <= 20)) continue;
+                if (!best || mine < bd) best = c->id, bd = mine;
+            }
+            if (!best) o->cand = 0;
+            else if (o->cand != best) o->cand = best, o->cand_since = now;
+            else if (now - o->cand_since >= 3000 && !back_soon(l, o, best, now)) ask(l, o, best, now);
+        }
+    }
+}
+
+static void on_objs(Conn *c, unsigned kind, const uint8_t *p, size_t n) {   /* (an enemies' event: p after its kind) */
+    NpObjs h;
+    if (n < sizeof h) {
+        send_error(c, NP_ERR_BAD, "an enemies' event of a wrong size");
+        return;
+    }
+    memcpy(&h, p, sizeof h);
+    if (h.version != 1) return;
+    if (n != sizeof h + (size_t)h.count * np_obj_entry(kind)) {
+        send_error(c, NP_ERR_BAD, "an enemies' event of a wrong size");
+        return;
+    }
+    const long long now = now_ms();
+    if (kind == NP_EV_OBJ_HERE) {
+        static NpObj in[NP_MAX_PAYLOAD / sizeof(NpObj)];
+        memcpy(in, p + sizeof h, (size_t)h.count * sizeof(NpObj));
+        on_obj_here(c, &h, in, now);
+    } else if (kind == NP_EV_OBJ_SAMPLE || kind == NP_EV_OBJ_STATE) on_obj_pose(c, kind, &h, p + sizeof h, now);
+    else if (kind == NP_EV_OBJ_REMOVE) on_obj_remove(c, &h, p + sizeof h, now);
+    else if (kind == NP_EV_OBJ_DAMAGE) on_obj_damage(c, &h, p + sizeof h, now);
 }
 
 static void save_dump(Conn *c, int l);
@@ -252,7 +700,9 @@ static void leave(Conn *c) {
     if (c->state != 3) return;
     const int l = c->lobby;
     const int seeding = c->save == 2;
+    objs_left(c, now_ms());
     c->state = 2, c->audience = 0, c->save = 0;
+    dead_forget(l);
     if (seeding) {   /* (gone before the lobby's save was whole: it starts again, from the next to have asked) */
         for (int k = 0; k < 6; k++) free(lobbies[l].save[k].k), free(lobbies[l].save[k].v);
         memset(lobbies[l].save, 0, sizeof lobbies[l].save);
@@ -568,14 +1018,22 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
     switch (type) {
     case NP_SCENE:
         if (n != 4) send_error(c, NP_ERR_BAD, "a scene of a wrong size");
-        else c->scene = (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24), audiences(c->lobby);
+        else {
+            const uint32_t was = c->scene;
+            if (was != (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24)) objs_left(c, now_ms());   /* (its enemies left with it) */
+            c->scene = (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24), audiences(c->lobby);
+            if (c->scene != was) dead_forget(c->lobby);
+        }
         return;
     case NP_MOTION:   /* (to those in its scene alone: nobody else could see it) */
         if (n < sizeof(NpMotion) || n > NP_MAX_PAYLOAD - 1) send_error(c, NP_ERR_BAD, "a motion of a wrong size");
-        else
+        else {
+            NpMotion mo;
+            memcpy(&mo, p, sizeof mo), memcpy(c->pos, mo.pos, sizeof c->pos), c->pos_at = now_ms();   /* (where its Link is: the enemies' nearest) */
             for (int i = 0; c->scene && i < MAX_CONNS; i++)
                 if (conns[i].state == 3 && conns[i].lobby == c->lobby && &conns[i] != c && conns[i].scene == c->scene)
                     send_frame(&conns[i], NP_MOTION, &c->id, 1, p, n);
+        }
         return;
     case NP_EVENT:
         if (n < 2 || n > NP_MAX_PAYLOAD - 1) send_error(c, NP_ERR_BAD, "an event of a wrong size");
@@ -589,7 +1047,8 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
             for (int i = 0; c->scene && e.scene == c->scene && i < MAX_CONNS; i++)
                 if (conns[i].state == 3 && conns[i].lobby == c->lobby && &conns[i] != c && conns[i].scene == c->scene)
                     send_frame(&conns[i], NP_EVENT, &c->id, 1, p, n);
-        } else to_lobby(c->lobby, c, NP_EVENT, &c->id, 1, p, n);
+        } else if (np_obj_entry((unsigned)(p[0] | p[1] << 8))) on_objs(c, (unsigned)(p[0] | p[1] << 8), p + 2, n - 2);   /* (the enemies: the server's) */
+        else to_lobby(c->lobby, c, NP_EVENT, &c->id, 1, p, n);
         return;
     case NP_SAVE: save_items(c, p, n); return;
     case NP_SAVE_ASK: save_ask(c); return;
@@ -747,6 +1206,7 @@ int main(int argc, char **argv) {
     say("Triforce co-op server (protocol %d) on port %d, up to %d lobbies of %d", NP_PROTO_VERSION, port, max_lobbies, NP_MAX_PLAYERS);
     say("every connection encrypted (X25519, XChaCha20-Poly1305); lobby passwords never sent");
     struct pollfd fds[MAX_CONNS + 1];
+    long long objs_ran = 0;
     for (;;) {
         int n = 0, who[MAX_CONNS + 1];
         fds[n].fd = ls, fds[n].events = POLLIN, fds[n].revents = 0, who[n++] = -1;
@@ -755,8 +1215,9 @@ int main(int argc, char **argv) {
                 fds[n].fd = conns[i].fd, fds[n].events = POLLIN | (conns[i].out_n ? POLLOUT : 0), fds[n].revents = 0;
                 who[n++] = i;
             }
-        if (poll(fds, (unsigned)n, 1000) < 0) continue;
+        if (poll(fds, (unsigned)n, 250) < 0) continue;   /* (at most a quarter second: the enemies' owners) */
         const long long t = now_ms();
+        if (t - objs_ran >= 250) objs_ran = t, run_objects(t);
         for (int k = 0; k < n; k++) {
             if (who[k] < 0) {
                 if (fds[k].revents & POLLIN) accept_all(ls);

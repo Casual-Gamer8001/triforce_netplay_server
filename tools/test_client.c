@@ -2,6 +2,10 @@
      test-client smoke [host] [port]                 two players, a wrong password, a pose relayed with its sender, save items
                                                      kept (only what is new sent on, a quest's furthest step), a late joiner,
                                                      ping, leave
+     test-client objs [host] [port]                  the enemies' owners: the first to have one owns it, samples from its owner
+                                                     alone, hits to the owner, its owner leaving hands it over, the dead given to
+                                                     a late player, a nearer player asked for, a paused owner's ask answered by
+                                                     its last sample
      test-client peer LOBBY PASSWORD MAP [seconds] [host] [port]   a stand-in player in MAP (the game's map name, as its log
                                                      says): joins, sends a still pose at the tick while anyone shares the map,
                                                      and says what it hears (who joins, its audience, how many poses, where).
@@ -554,6 +558,136 @@ static int save_mode(const char *lobby, const char *password, int count, char **
     return 0;
 }
 
+/* the enemies (NP_EV_OBJ_*): an event of a kind with these entries (each the kind's size) */
+static void objs_send(Client *c, unsigned kind, uint8_t variant, uint8_t status, const void *entries, int count) {
+    uint8_t m[NP_MAX_PAYLOAD];
+    NpObjs h;
+    memset(&h, 0, sizeof h);
+    h.scene = np_scene_id("HyruleField"), h.variant = variant, h.version = 1, h.count = (uint16_t)count, h.status = status;
+    m[0] = (uint8_t)kind, m[1] = (uint8_t)(kind >> 8), memcpy(m + 2, &h, sizeof h), memcpy(m + 2 + sizeof h, entries, count * np_obj_entry(kind));
+    send_frame(c, NP_EVENT, m, 2 + sizeof h + count * np_obj_entry(kind));
+}
+static NpObj obj_of(uint64_t key, uint16_t epoch, uint8_t who) {
+    NpObj e;
+    memset(&e, 0, sizeof e);
+    e.key = key, e.epoch = epoch, e.who = who;
+    return e;
+}
+/* an entry with a pose (SAMPLE, STATE) */
+static void obj_posed(uint8_t *out, uint64_t key, uint16_t epoch, float x, int32_t life) {
+    const NpObj e = obj_of(key, epoch, 0);
+    NpObjPose s;
+    memset(&s, 0, sizeof s);
+    s.pos[0] = x, s.rot[3] = 1, s.life = life, s.most = 10;
+    memcpy(out, &e, sizeof e), memcpy(out + sizeof e, &s, sizeof s);
+}
+static void at_place(Client *c, float x) {   /* (our Link's place: a motion) */
+    NpMotion m;
+    memset(&m, 0, sizeof m);
+    m.pos[0] = x, m.rot[3] = 1;
+    send_frame(c, NP_MOTION, &m, sizeof m);
+}
+/* the next enemies' event of a kind within ms (other frames passed over): its sender, and its first entry's NpObj and pose
+   (when it has one) (1); 0 none */
+static int obj_heard(Client *c, int ms, unsigned kind, uint8_t *from, NpObj *e, NpObjPose *pose, int *count) {
+    const long long until = now_ms() + ms;
+    uint8_t t, *pl;
+    size_t n;
+    while (now_ms() < until) {
+        if (!recv_frame(c, (int)(until - now_ms()), &t, &pl, &n)) return 0;
+        if (t != NP_EVENT || n < 3 + sizeof(NpObjs) || (unsigned)(pl[1] | pl[2] << 8) != kind) continue;
+        NpObjs h;
+        memcpy(&h, pl + 3, sizeof h);
+        if (!h.count || n != 3 + sizeof h + h.count * np_obj_entry(kind)) continue;
+        *from = pl[0], memcpy(e, pl + 3 + sizeof h, sizeof *e), *count = h.count;
+        if (pose && np_obj_entry(kind) == sizeof(NpObj) + sizeof(NpObjPose)) memcpy(pose, pl + 3 + sizeof h + sizeof *e, sizeof *pose);
+        return 1;
+    }
+    return 0;
+}
+
+/* the next enemies' event of a kind about one enemy within ms (others passed over) (1); 0 none */
+static int obj_heard_of(Client *c, int ms, unsigned kind, uint64_t key, uint8_t *from, NpObj *e, NpObjPose *pose) {
+    const long long until = now_ms() + ms;
+    int count;
+    while (now_ms() < until)
+        if (obj_heard(c, (int)(until - now_ms()), kind, from, e, pose, &count) && e->key == key) return 1;
+    return 0;
+}
+
+static int objs_check(void) {
+    Client a, b, l;
+    uint8_t from, buf[sizeof(NpObj) + sizeof(NpObjHit)];
+    size_t n;
+    int count;
+    NpObj e, list[2];
+    NpObjPose s;
+    const uint64_t e1 = 0x1111111111111111ULL, e2 = 0x2222222222222222ULL, e3 = 0x3333333333333333ULL;
+    connect_to(&a), hello(&a, "Amber");
+    CHECK(join(&a, "objs", "a long secret", &n) == NP_JOINED, "Amber makes the lobby");
+    connect_to(&b), hello(&b, "Tyler");
+    CHECK(join(&b, "objs", "a long secret", &n) == NP_JOINED, "Tyler joins it");
+    scene(&a, "HyruleField"), scene(&b, "HyruleField");
+    list[0] = obj_of(e1, 0, NP_OBJ_AWAKE), list[1] = obj_of(e2, 0, NP_OBJ_AWAKE);
+    objs_send(&a, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list, 2);
+    CHECK(obj_heard(&a, 3000, NP_EV_OBJ_OWNER, &from, &e, NULL, &count) && from == NP_SERVER_ID && count == 2 && e.who == a.id && e.epoch == 0,
+          "the first to have them owns them, at epoch 0");
+    objs_send(&b, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list, 1);
+    CHECK(obj_heard(&b, 3000, NP_EV_OBJ_OWNER, &from, &e, NULL, &count) && e.key == e1 && e.who == a.id, "another who has one is told its owner");
+    obj_posed(buf, e1, 0, 0, 10), objs_send(&a, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 1);
+    CHECK(obj_heard(&b, 3000, NP_EV_OBJ_SAMPLE, &from, &e, &s, &count) && from == a.id && e.key == e1 && s.life == 10, "the owner's sample relayed");
+    obj_posed(buf, e1, 0, 0, 1), objs_send(&b, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 1);
+    CHECK(!obj_heard(&a, 300, NP_EV_OBJ_SAMPLE, &from, &e, &s, &count), "a sample from one not its owner is not");
+    {
+        NpObjHit hit;
+        memset(&hit, 0, sizeof hit);
+        hit.amount = 3;
+        e = obj_of(e1, 0, 1), memcpy(buf, &e, sizeof e), memcpy(buf + sizeof e, &hit, sizeof hit);
+        objs_send(&b, NP_EV_OBJ_DAMAGE, NP_VARIANT_CHILD, 0, buf, 1);
+        NpObj got;
+        CHECK(obj_heard(&a, 3000, NP_EV_OBJ_DAMAGE, &from, &got, NULL, &count) && from == b.id && got.key == e1, "a hit on a copy goes to the owner");
+    }
+    scene(&a, "Graveyard");   /* (its owner leaves the map: to the other, with its last state) */
+    CHECK(obj_heard(&b, 3000, NP_EV_OBJ_STATE, &from, &e, &s, &count) && e.key == e1 && e.epoch == 1 && s.life == 10,
+          "its owner gone, the other is given its last state at epoch 1");
+    CHECK(obj_heard(&b, 3000, NP_EV_OBJ_OWNER, &from, &e, NULL, &count) && e.key == e1 && e.who == b.id && e.epoch == 1, "and told it owns it");
+    {
+        NpObjWhere w;
+        memset(&w, 0, sizeof w);
+        e = obj_of(e1, 1, NP_REMOVE_DEAD), memcpy(buf, &e, sizeof e), memcpy(buf + sizeof e, &w, sizeof w);
+        objs_send(&b, NP_EV_OBJ_REMOVE, NP_VARIANT_CHILD, 0, buf, 1);
+    }
+    connect_to(&l), hello(&l, "Late");
+    CHECK(join(&l, "objs", "a long secret", &n) == NP_JOINED, "a late player joins");
+    scene(&l, "HyruleField");
+    objs_send(&l, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list, 1);
+    CHECK(obj_heard(&l, 3000, NP_EV_OBJ_REMOVE, &from, &e, NULL, &count) && e.key == e1 && e.who == NP_REMOVE_DEAD,
+          "one killed before a player came: dead for it too");
+    /* (a nearer player: Amber back, far; the late one 5 m from it, 3 s: asked over) */
+    scene(&a, "HyruleField");
+    list[0] = obj_of(e3, 0, NP_OBJ_AWAKE);
+    objs_send(&a, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list, 1);
+    CHECK(obj_heard_of(&a, 3000, NP_EV_OBJ_OWNER, e3, &from, &e, NULL) && e.who == a.id, "a new one, Amber's");
+    objs_send(&l, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list, 1);
+    at_place(&a, 100), at_place(&l, 5);
+    obj_posed(buf, e3, 0, 0, 7), objs_send(&a, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 1);
+    for (int k = 0; k < 6; k++) at_place(&a, 100), at_place(&l, 5), obj_heard(&l, 500, NP_EV_OBJ_STATE, &from, &e, &s, &count);
+    CHECK(obj_heard_of(&a, 3000, NP_EV_OBJ_ASK, e3, &from, &e, NULL) && e.who == l.id, "a player 10 m nearer for 3 s: its owner asked");
+    obj_posed(buf, e3, 0, 0, 6), objs_send(&a, NP_EV_OBJ_STATE, NP_VARIANT_CHILD, 0, buf, 1);
+    CHECK(obj_heard_of(&l, 3000, NP_EV_OBJ_STATE, e3, &from, &e, &s) && e.epoch == 1 && s.life == 6,
+          "the owner's answer given to the nearer one, at epoch 1");
+    CHECK(obj_heard_of(&a, 3000, NP_EV_OBJ_OWNER, e3, &from, &e, NULL) && e.who == l.id && e.epoch == 1, "everyone told");
+    /* (the new owner paused 6 s, no answer to its ask: handed over by its last sample, 500 ms on) */
+    obj_posed(buf, e3, 1, 0, 5), objs_send(&l, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 1);
+    objs_send(&l, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, NP_PLAYER_PAUSED, list, 1);
+    for (int k = 0; k < 14; k++) at_place(&a, 100), at_place(&l, 5), obj_heard(&l, 500, NP_EV_OBJ_SAMPLE, &from, &e, &s, &count);
+    CHECK(obj_heard_of(&a, 3000, NP_EV_OBJ_STATE, e3, &from, &e, &s) && e.epoch == 2 && s.life == 5,
+          "a paused owner: its last sample to the next, unanswered");
+    printf("ok: enemies owned by the first to have them, samples from the owner alone, hits to the owner, its owner leaving hands it "
+           "over with its state, the dead given to a late player, a nearer player asked for, a paused owner's unanswered ask\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -563,6 +697,11 @@ int main(int argc, char **argv) {
         if (argc > 2) host = argv[2];
         if (argc > 3) port = argv[3];
         return smoke();
+    }
+    if (argc >= 2 && !strcmp(argv[1], "objs")) {
+        if (argc > 2) host = argv[2];
+        if (argc > 3) port = argv[3];
+        return objs_check();
     }
     if (argc >= 5 && !strcmp(argv[1], "peer")) {
         if (argc > 6) host = argv[6];
@@ -580,7 +719,7 @@ int main(int argc, char **argv) {
             }
         return save_mode(argv[2], argv[3], nb, argv + 4);
     }
-    fprintf(stderr, "usage: %s smoke [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port] | save LOBBY PASSWORD "
+    fprintf(stderr, "usage: %s smoke [host] [port] | objs [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port] | save LOBBY PASSWORD "
                     "[f:HASH|k:KEY|d:HASH|s:HASH:STEP|a:HASH:CHANGE|v:HASH:VALUE...] [-- host port]\n", argv[0]);
     return 2;
 }
