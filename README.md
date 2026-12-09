@@ -54,6 +54,11 @@ After the keys, the client says `HELLO` (player name), then `JOIN` (lobby, proof
 - **`SAVE`**: save-data chunks. The server merges each chunk into the lobby's copy using a rule chosen by the chunk's id,
   never by the client: OR for flags, maximum for counters, replace for the rest. The merged chunk goes to every player
   only when it changed. A player who joins late receives every chunk the lobby already has.
+- **`SEED`**: a randomizer lobby's seed (the `seed.ootrr` file OOTRR makes: where the items are), so every game in the
+  lobby plays the same one. The lobby keeps its first whole seed (its BLAKE2b-256 checked) for as long as it lives, tells
+  everyone who joins which seed it has (none yet, or its size, hash and name), and gives it out a part at a time to a game
+  whose own seed differs. That game offers its player to restart with it, and asks for the lobby's save only once its seed
+  is the lobby's.
 
 The server checks the size and order of every frame, stamps the sender on everything it relays, and closes connections
 that send faster than 64 KB/s (with a 192 KB burst) or fall 256 KB behind.
@@ -75,6 +80,8 @@ server running on port 27620:
 
 ```sh
 ./build/test-client smoke                     # every server behaviour, including a tampered frame
+./build/test-client objs                      # the enemies' owners
+./build/test-client seed                      # a randomizer lobby's seed: kept, told, fetched in parts, a second refused
 ./build/test-client peer LOBBY PASSWORD MAP 60    # a stand-in second player in MAP (the game logs its map's name)
 ```
 

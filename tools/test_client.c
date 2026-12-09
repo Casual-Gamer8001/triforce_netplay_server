@@ -6,6 +6,9 @@
                                                      alone, hits to the owner, its owner leaving hands it over, the dead given to
                                                      a late player, a nearer player asked for, a paused owner's ask answered by
                                                      its last sample
+     test-client seed [host] [port]                  a randomizer lobby's seed: none at first, the first whole one kept (its hash
+                                                     checked) and told to all, a second refused, a late joiner fetching it a part
+                                                     at a time; a vanilla lobby has none
      test-client peer LOBBY PASSWORD MAP [seconds] [host] [port]   a stand-in player in MAP (the game's map name, as its log
                                                      says): joins, sends a still pose at the tick while anyone shares the map,
                                                      and says what it hears (who joins, its audience, how many poses, where).
@@ -688,11 +691,101 @@ static int objs_check(void) {
     return 0;
 }
 
+/* ---- a randomizer lobby's seed (NP_SEED) ---- */
+static void seed_part(Client *c, uint8_t op, const uint8_t *file, uint32_t size, const uint8_t hash[32], const char *name, uint32_t at, uint32_t n) {
+    uint8_t buf[sizeof(NpSeedHead) + NP_SEED_PART_MOST];
+    NpSeedHead h;
+    memset(&h, 0, sizeof h);
+    h.op = op, h.size = size, h.at = at;
+    memcpy(h.hash, hash, 32), memcpy(h.name, name, strlen(name));
+    memcpy(buf, &h, sizeof h);
+    if (n) memcpy(buf + sizeof h, file + at, n);
+    send_frame(c, NP_SEED, buf, sizeof h + n);
+}
+static void seed_put(Client *c, const uint8_t *file, uint32_t size, const uint8_t hash[32], const char *name) {
+    for (uint32_t at = 0; at < size; at += NP_SEED_PART_MOST)
+        seed_part(c, NP_SEED_PUT, file, size, hash, name, at, size - at < NP_SEED_PART_MOST ? size - at : NP_SEED_PART_MOST);
+}
+/* the next NP_SEED of an op within ms (others passed over): 1, its head and its bytes in frame_buf after it; 0 none */
+static int seed_heard(Client *c, int ms, uint8_t op, NpSeedHead *h, size_t *bytes) {
+    const long long until = now_ms() + ms;
+    uint8_t t, *pl;
+    size_t n;
+    while (now_ms() < until)
+        if (recv_frame(c, (int)(until - now_ms()), &t, &pl, &n) && t == NP_SEED && n >= sizeof *h) {
+            memcpy(h, pl, sizeof *h);
+            if (h->op != op) continue;
+            *bytes = n - sizeof *h;
+            return 1;
+        }
+    return 0;
+}
+static int seed_check(void) {
+    Client a, b, late, v;
+    NpSeedHead h;
+    size_t n, got;
+    static uint8_t file[5000], other[300], back[sizeof file];
+    for (size_t i = 0; i < sizeof file; i++) file[i] = (uint8_t)("{\"format\":\"ootrr-seed\"}"[i % 23] ^ (i / 23));
+    memset(other, 'x', sizeof other);
+    uint8_t hash[32], other_hash[32], wrong[32];
+    crypto_blake2b(hash, 32, file, sizeof file), crypto_blake2b(other_hash, 32, other, sizeof other);
+    memset(wrong, 7, sizeof wrong);
+
+    make_rules.type = NP_LOBBY_RANDOMIZER;
+    connect_to(&a), hello(&a, "Amber");
+    CHECK(join(&a, "rando", "a long secret", &n) == NP_JOINED && joined_rules.type == NP_LOBBY_RANDOMIZER, "Amber makes a randomizer lobby");
+    CHECK(seed_heard(&a, 3000, NP_SEED_HAVE, &h, &got) && h.size == 0, "its maker told it has no seed yet");
+    connect_to(&b), hello(&b, "Tyler");
+    CHECK(join(&b, "rando", "a long secret", &n) == NP_JOINED, "Tyler joins it");
+    CHECK(seed_heard(&b, 3000, NP_SEED_HAVE, &h, &got) && h.size == 0, "a joiner told it has none either");
+    /* (a seed whose bytes are not the hash it named: dropped, nobody told) */
+    seed_put(&b, other, sizeof other, wrong, "Bad");
+    CHECK(!seed_heard(&a, 400, NP_SEED_HAVE, &h, &got), "a seed that does not match its hash is not kept");
+    /* (Amber's, in parts; Tyler's sent meanwhile is passed over, Tyler told the lobby has none yet) */
+    seed_part(&a, NP_SEED_PUT, file, sizeof file, hash, "Hyrule42", 0, NP_SEED_PART_MOST);
+    seed_put(&b, other, sizeof other, other_hash, "Other");
+    CHECK(seed_heard(&b, 3000, NP_SEED_HAVE, &h, &got) && h.size == 0, "a seed sent while another is on its way is passed over");
+    for (uint32_t at = NP_SEED_PART_MOST; at < sizeof file; at += NP_SEED_PART_MOST)
+        seed_part(&a, NP_SEED_PUT, file, sizeof file, hash, "Hyrule42", at, sizeof file - at < NP_SEED_PART_MOST ? (uint32_t)(sizeof file - at) : NP_SEED_PART_MOST);
+    CHECK(seed_heard(&a, 3000, NP_SEED_HAVE, &h, &got) && h.size == sizeof file && !memcmp(h.hash, hash, 32) && !strcmp(h.name, "Hyrule42"),
+          "the first whole seed is the lobby's: its sender told");
+    CHECK(seed_heard(&b, 3000, NP_SEED_HAVE, &h, &got) && h.size == sizeof file && !memcmp(h.hash, hash, 32), "and everyone in it");
+    /* (once it has one, another is not taken: its sender told the lobby's again) */
+    seed_put(&b, other, sizeof other, other_hash, "Other");
+    CHECK(seed_heard(&b, 3000, NP_SEED_HAVE, &h, &got) && !memcmp(h.hash, hash, 32), "a second seed is refused, the lobby's said again");
+    /* (a late joiner: told it, fetches it a part at a time) */
+    connect_to(&late), hello(&late, "Late");
+    CHECK(join(&late, "rando", "a long secret", &n) == NP_JOINED, "a late player joins");
+    CHECK(seed_heard(&late, 3000, NP_SEED_HAVE, &h, &got) && h.size == sizeof file && !memcmp(h.hash, hash, 32), "a joiner told the lobby's seed");
+    for (uint32_t at = 0; at < sizeof file;) {
+        seed_part(&late, NP_SEED_GET, file, sizeof file, hash, "", at, 0);
+        CHECK(seed_heard(&late, 3000, NP_SEED_PART, &h, &got) && h.at == at && got && got <= NP_SEED_PART_MOST, "a part of the lobby's seed");
+        memcpy(back + at, frame_buf + sizeof h, got), at += (uint32_t)got;
+    }
+    CHECK(!memcmp(back, file, sizeof file), "the fetched seed is the one sent, byte for byte");
+    seed_part(&late, NP_SEED_GET, other, sizeof other, other_hash, "", 0, 0);
+    CHECK(seed_heard(&late, 3000, NP_SEED_HAVE, &h, &got) && !memcmp(h.hash, hash, 32), "a GET of another seed: told the lobby's");
+    /* (a vanilla lobby: no seed told, none taken) */
+    make_rules.type = NP_LOBBY_VANILLA;
+    connect_to(&v), hello(&v, "Vanilla");
+    CHECK(join(&v, "plain", "a long secret", &n) == NP_JOINED && joined_rules.type == NP_LOBBY_VANILLA, "a vanilla lobby");
+    seed_put(&v, other, sizeof other, other_hash, "Other");
+    CHECK(!seed_heard(&v, 400, NP_SEED_HAVE, &h, &got), "a vanilla lobby has no seed and takes none");
+    printf("ok: a randomizer lobby's seed is its first whole seed's (its hash checked), told to all and to whoever joins, fetched a "
+           "part at a time byte for byte; a second seed refused; a vanilla lobby has none\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
+    if (argc >= 2 && !strcmp(argv[1], "seed")) {
+        if (argc > 2) host = argv[2];
+        if (argc > 3) port = argv[3];
+        return seed_check();
+    }
     if (argc >= 2 && !strcmp(argv[1], "smoke")) {
         if (argc > 2) host = argv[2];
         if (argc > 3) port = argv[3];
@@ -719,7 +812,7 @@ int main(int argc, char **argv) {
             }
         return save_mode(argv[2], argv[3], nb, argv + 4);
     }
-    fprintf(stderr, "usage: %s smoke [host] [port] | objs [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port] | save LOBBY PASSWORD "
+    fprintf(stderr, "usage: %s smoke [host] [port] | objs [host] [port] | seed [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port] | save LOBBY PASSWORD "
                     "[f:HASH|k:KEY|d:HASH|s:HASH:STEP|a:HASH:CHANGE|v:HASH:VALUE...] [-- host port]\n", argv[0]);
     return 2;
 }

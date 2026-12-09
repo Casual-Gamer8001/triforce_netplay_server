@@ -17,7 +17,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define NP_PROTO_VERSION 8
+#define NP_PROTO_VERSION 9
 #define NP_DEFAULT_PORT 27620
 #define NP_MAX_PAYLOAD 8192   /* (a reliable frame's size at most) */
 #define NP_HEADER 3
@@ -46,8 +46,9 @@ enum {
     NP_SCENE = 14,    /* c->s: u32 scene (np_scene_id of the map's place, np_place: a place's maps for either age share it;
                          0 none: the title, a load), when it changes */
     NP_AUDIENCE = 15, /* s->c: u32 bits of the player ids in your scene (bit 1 << id), when it changes. None: send no poses */
-    NP_MOTION = 16,   /* c->s: NpMotion, then what changed in the animation (the game's netplay_anim.h), nothing when
-                         nothing did; s->c: u8 sender, the same. Every network tick while the audience is not empty; relayed
+    NP_MOTION = 16,   /* c->s: NpMotion, then the skeleton's whole pose (the game's host/netplay_skel.c, its first byte 0x82)
+                         or, without it, what changed in the animation (the game's netplay_anim.h), nothing when nothing did;
+                         s->c: u8 sender, the same. Every network tick while the audience is not empty; relayed
                          only within the sender's scene. Where the player is and how they move: nothing else */
     NP_EVENT = 17,    /* c->s: u16 kind (NP_EV_*), data; s->c: u8 sender, u16 kind, data. Relayed to the lobby's others, or
                          as its kind says */
@@ -63,6 +64,13 @@ enum {
     NP_SAVE_STATE = 23,   /* s->c: u8 NP_SAVE_SEED (send your whole save, then NP_SAVE_SEEDED) or NP_SAVE_ALL (the lobby's whole
                          save is sent: make yours the same, the progress past the lobby's taken back too, then send changes) */
     NP_SAVE_SEEDED = 24,  /* c->s: no payload: the seeder's whole save is sent */
+    NP_SEED = 25,     /* either way: a randomizer lobby's seed, the file OOTRR made (seed.ootrr: where the items are), so every
+                         game in it plays the same one (host/netplay_rando.c): NpSeedHead (its op: NP_SEED_*), then a PUT's or a
+                         PART's bytes. The lobby's seed is its first seed's, as its save is its first save's: the first player in
+                         it with a seed on sends it (PUT), and the server keeps it while the lobby lives. Everyone in a randomizer
+                         lobby is told the lobby's seed (HAVE: when they join, size 0 while it has none, and when it is set); a
+                         game whose own seed differs fetches it (GET, answered with PART, one part at a time) and offers the
+                         player to restart with it. Such a game asks for the lobby's save only once its seed is the lobby's */
     NP_APPEAR = 20,   /* c->s: NpAppear, then its sections; s->c: u8 sender, the same. How the player looks (body, hero, gear,
                          colours): sent when it changes and on joining; the server keeps each player's last and gives every
                          one to whoever joins, and relays it to the whole lobby (not by scene: everyone keeps it) */
@@ -89,7 +97,52 @@ enum {
                                too, from the last owner); the dead kept per map for whoever comes in, while anyone is in it */
     NP_EV_OBJ_DAMAGE = 8,   /* c->s->owner: hits our copy took, summed 100 ms (who: the cause): + NpObjHit; to its owner alone,
                                whatever the epoch */
+    /* the things a player throws or sets down (a bomb, a bombchu: host/netplay_shots.c), shown in the other games of that map,
+       as Squadala's co-op mod shows them (docs/spawns.md): NpObjs (the map), then its count NpShot. Relayed to the whole lobby
+       by every server (a kind it does not know); each game keeps those of its map */
+    NP_EV_SHOT = 9,
+    /* the rocks, boulders and cracked walls broken in a map (host/netplay_breaks.c): NpObjs (the map), then its count NpBreak;
+       sent by a game that saw them break, and its whole list again when another player comes into its scene. Relayed to the
+       whole lobby by every server (a kind it does not know); each game keeps those of its map */
+    NP_EV_BREAK = 10,
+    /* what a player's Link sounds (his voice, his sword, his items, the Ocarina's notes) by the game's own asset names
+       (host/netplay_sound.c): NpObjs (the map), then its count NpSound; each game plays them on that player's puppet. Relayed
+       to the whole lobby by every server (a kind it does not know); each game keeps those of its map */
+    NP_EV_SOUND = 11,
 };
+typedef struct {
+    uint8_t len;       /* (the name's length, 1 to NP_SOUND_NAME_MOST) */
+    uint8_t flags;     /* (NP_SOUND_OCARINA: an Ocarina note, the game's "Ocarina" sound user's) */
+    char name[54];     /* (the asset's name: letters, digits and '_'; not terminated) */
+} NpSound;
+_Static_assert(sizeof(NpSound) == 56, "NpSound is sent as it is: no padding");
+enum { NP_SOUND_OCARINA = 1 };
+#define NP_SOUND_NAME_MOST 54
+#define NP_SOUNDS_EVENT_MOST 32   /* (an event's entries at most) */
+typedef struct {
+    uint64_t key;      /* (its placement's hash: the map's Banc instance, the same in every game) */
+    uint8_t flags;     /* (NP_BREAK_LISTED: from a list given again, not a break just seen) */
+    uint8_t pad[7];
+} NpBreak;
+_Static_assert(sizeof(NpBreak) == 16, "NpBreak is sent as it is: no padding");
+enum { NP_BREAK_LISTED = 1 };
+#define NP_BREAKS_EVENT_MOST 64   /* (an event's entries at most) */
+typedef struct {
+    uint32_t id;       /* (the thrower's own count: with the event's sender, one thing in every game) */
+    uint8_t what;      /* (NP_SHOT_BOMB, NP_SHOT_BOMBCHU, NP_SHOT_BOOMERANG) */
+    uint8_t step;      /* (NP_SHOT_MOVE: where it is now, the first one makes it; NP_SHOT_BLOWN: it blew up there; NP_SHOT_GONE) */
+    uint8_t flags;     /* (NP_SHOT_HELD: in its thrower's hands) */
+    uint8_t pad;
+    float pos[3];
+    float rot[4];      /* (a quaternion: x, y, z, w) */
+    float vel[3];      /* (m/s) */
+    uint32_t seq;      /* (the thrower's entries of it, counted) */
+} NpShot;
+_Static_assert(sizeof(NpShot) == 52, "NpShot is sent as it is: no padding");
+enum { NP_SHOT_BOMB = 1, NP_SHOT_BOMBCHU = 2, NP_SHOT_BOOMERANG = 3 };
+enum { NP_SHOT_MOVE = 0, NP_SHOT_BLOWN = 1, NP_SHOT_GONE = 2 };
+enum { NP_SHOT_HELD = 1 };
+#define NP_SHOTS_MOST ((NP_MAX_PAYLOAD - 3 - 12) / sizeof(NpShot))   /* (an event's entries at most: its kind, the sender, NpObjs) */
 typedef struct {
     uint32_t scene;   /* (np_scene_id: the sender's, when it rose) */
     uint8_t key;      /* 0 a Bool (value: its name's hash), 1 a Bool64bitKey */
@@ -178,9 +231,14 @@ typedef struct {
    what is in hand: u8 count, then {u8 EquipmentUser slot, u8 flags (1 a placement follows, 2 a name), u16 the bone its piece
    hangs from, [12 s16: the piece's 3x4 placement from the bone in 1/4096; none, unturned at it], [u8 length, the piece's row
    name]} each, for each awake piece of the hand slots (what is put away sleeps). NP_APPEAR_LOOK u8 length, the character's id
-   (host/netplay_chars.c: "linkle"; none, Link). A reader skips a kind it does not know) */
+   (host/netplay_chars.c: "linkle"; 0 long, Link), then (when the section goes on) u8 count and the colours of the age played,
+   {u8 length, the launcher's part id ("kokiri", "boots": launcher LinkColors.cs, Linkle.cs), u8 r, g, b} each. A reader skips
+   a kind it does not know, and what a section has past what it reads) */
 enum { NP_APPEAR_GEAR = 1, NP_APPEAR_HANDS = 2, NP_APPEAR_LOOK = 3 };
 #define NP_LOOK_ID_MAX 24
+#define NP_LOOK_COLORS_MAX 24
+#define NP_LOOK_PART_MAX 24
+typedef struct { char part[NP_LOOK_PART_MAX]; uint8_t rgb[3]; } NpColor;
 #define NP_HANDS_MAX 320
 
 /* a rotation's rows as a quaternion, and back */
@@ -252,5 +310,25 @@ typedef struct {
 } NpRules;
 enum { NP_LOBBY_VANILLA = 0, NP_LOBBY_RANDOMIZER = 1 };
 enum { NP_SYNC_AMMO = 1, NP_SYNC_BOTTLES = 2, NP_SYNC_MASKS = 4, NP_SYNC_RUPEES = 8 };
+
+/* a randomizer lobby's seed (NP_SEED): the head of each frame, then a PUT's or a PART's bytes (NP_SEED_PART_MOST at most) */
+typedef struct {
+    uint8_t op;          /* NP_SEED_* */
+    uint8_t pad[3];
+    uint32_t size;       /* (the seed file's bytes, 1 to NP_SEED_MOST; HAVE: 0 while the lobby has none) */
+    uint32_t at;         /* (PUT, GET, PART: where the part starts in the file; HAVE: 0) */
+    uint8_t hash[32];    /* (BLAKE2b-256 of the whole file: which seed it is) */
+    char name[NP_NAME];  /* (the seed's name as its file says ("seed"), printable, NUL-padded: shown to the players only) */
+} NpSeedHead;
+_Static_assert(sizeof(NpSeedHead) == 76, "NpSeedHead is sent as it is: no padding");
+enum {
+    NP_SEED_HAVE = 1,    /* s->c: the lobby's seed (size 0: none yet) */
+    NP_SEED_PUT = 2,     /* c->s: a part of our seed, in order from 0; the server keeps it once whole and its hash matches, and
+                            tells the lobby (HAVE). Taken only while the lobby has no seed, from one sender at a time */
+    NP_SEED_GET = 3,     /* c->s: the part of the lobby's seed from `at` (size and hash: the lobby's, as HAVE said) */
+    NP_SEED_PART = 4,    /* s->c: that part */
+};
+#define NP_SEED_MOST (128u << 10)   /* (a seed file's bytes at most: OOTRR 0.9.0's with its default settings has 14 KB) */
+#define NP_SEED_PART_MOST 2048      /* (a part's bytes at most: a PUT a network tick stays well under the server's rate) */
 
 #endif

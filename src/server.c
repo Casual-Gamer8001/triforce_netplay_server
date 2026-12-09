@@ -178,6 +178,12 @@ typedef struct {
     uint32_t objs_n, objs_cap;
     Dead *dead;
     uint32_t dead_n, dead_cap;
+    /* (a randomizer lobby's seed (NP_SEED): its first seed's, kept while it lives; the one being sent until it is whole) */
+    uint8_t *seed, *seed_in;
+    uint32_t seed_n, seed_in_n, seed_in_size;
+    uint8_t seed_hash[32], seed_in_hash[32];
+    char seed_name[NP_NAME + 1], seed_in_name[NP_NAME + 1];
+    uint8_t seed_from;   /* (who sends it, 0 nobody) */
 } Lobby;
 
 static Conn conns[MAX_CONNS];
@@ -285,7 +291,85 @@ static void audiences(int l) {
 static void lobby_free(int l) {
     for (int k = 0; k < 6; k++) free(lobbies[l].save[k].k), free(lobbies[l].save[k].v);
     free(lobbies[l].objs), free(lobbies[l].dead);
+    free(lobbies[l].seed), free(lobbies[l].seed_in);
     memset(&lobbies[l], 0, sizeof lobbies[l]);
+}
+
+/* ---- a randomizer lobby's seed (NP_SEED): the file OOTRR made (seed.ootrr, where the items are), so every game in it plays
+   the same one. Its first seed's, as its save is its first save's: the first player with a seed on sends it in parts (PUT), from
+   0 and in order; once whole and its BLAKE2b-256 is the one each part named, the lobby keeps it and everyone in it is told
+   (HAVE). One sender at a time; a sender gone (or starting again from 0) drops what it sent. Whoever joins a randomizer lobby is
+   told its seed (HAVE, size 0 while it has none); a game whose seed differs fetches it, a part a GET ---- */
+static void seed_send(Conn *c, uint8_t op, const Lobby *L, uint32_t at, const void *bytes, size_t n) {
+    NpSeedHead h;
+    memset(&h, 0, sizeof h);
+    h.op = op, h.size = L->seed ? L->seed_n : 0, h.at = at;
+    if (L->seed) memcpy(h.hash, L->seed_hash, 32), memcpy(h.name, L->seed_name, strlen(L->seed_name));
+    send_frame(c, NP_SEED, &h, sizeof h, bytes, n);
+}
+static void seed_drop_upload(Lobby *L) {
+    free(L->seed_in), L->seed_in = NULL;
+    L->seed_in_n = L->seed_in_size = 0, L->seed_from = 0;
+}
+static void on_seed(Conn *c, const uint8_t *p, size_t n) {
+    NpSeedHead h;
+    if (n < sizeof h || n > sizeof h + NP_SEED_PART_MOST) {
+        send_error(c, NP_ERR_BAD, "a seed frame of a wrong size");
+        return;
+    }
+    memcpy(&h, p, sizeof h);
+    const int l = c->lobby;
+    Lobby *L = &lobbies[l];
+    const uint8_t *part = p + sizeof h;
+    const size_t pn = n - sizeof h;
+    if (h.op == NP_SEED_GET) {
+        if (!L->seed || h.size != L->seed_n || crypto_verify32(h.hash, L->seed_hash)) seed_send(c, NP_SEED_HAVE, L, 0, NULL, 0);
+        else if (h.at < L->seed_n) {
+            const uint32_t left = L->seed_n - h.at;
+            seed_send(c, NP_SEED_PART, L, h.at, L->seed + h.at, left < NP_SEED_PART_MOST ? left : NP_SEED_PART_MOST);
+        }
+        return;
+    }
+    if (h.op != NP_SEED_PUT) {
+        send_error(c, NP_ERR_BAD, "a seed frame of no known op");
+        return;
+    }
+    char name[NP_NAME + 1];
+    if (!pn || !h.size || h.size > NP_SEED_MOST || h.at > h.size || pn > h.size - h.at || !take_text((const uint8_t *)h.name, NP_NAME, name, 1)) {
+        send_error(c, NP_ERR_BAD, "a seed part of a wrong size or name");
+        return;
+    }
+    /* (only into a randomizer lobby with no seed yet, from its one sender: anything else is passed over, its sender told the
+       lobby's seed again) */
+    if (L->rules.type != NP_LOBBY_RANDOMIZER || L->seed || (L->seed_from && L->seed_from != c->id)) {
+        if (L->rules.type == NP_LOBBY_RANDOMIZER && h.at == 0) seed_send(c, NP_SEED_HAVE, L, 0, NULL, 0);
+        return;
+    }
+    if (h.at == 0) {
+        seed_drop_upload(L);
+        if (!(L->seed_in = (uint8_t *)malloc(h.size))) return;
+        L->seed_from = c->id, L->seed_in_size = h.size;
+        memcpy(L->seed_in_hash, h.hash, 32), snprintf(L->seed_in_name, sizeof L->seed_in_name, "%s", name);
+    } else if (L->seed_from != c->id || h.at != L->seed_in_n || h.size != L->seed_in_size || crypto_verify32(h.hash, L->seed_in_hash)) {
+        say("%s: a seed part out of order for lobby '%s': what was sent is dropped", c->name, L->name);
+        seed_drop_upload(L);
+        return;
+    }
+    memcpy(L->seed_in + L->seed_in_n, part, pn), L->seed_in_n += (uint32_t)pn;
+    if (L->seed_in_n < L->seed_in_size) return;
+    uint8_t got[32];
+    crypto_blake2b(got, 32, L->seed_in, L->seed_in_size);
+    if (crypto_verify32(got, L->seed_in_hash)) {
+        say("%s: the seed sent for lobby '%s' is not the one it named (its hash): dropped", c->name, L->name);
+        seed_drop_upload(L);
+        return;
+    }
+    L->seed = L->seed_in, L->seed_n = L->seed_in_size, L->seed_in = NULL;
+    memcpy(L->seed_hash, L->seed_in_hash, 32), snprintf(L->seed_name, sizeof L->seed_name, "%s", L->seed_in_name);
+    seed_drop_upload(L);
+    say("lobby '%s' plays %s's seed '%s' (%u bytes)", L->name, c->name, L->seed_name, L->seed_n);
+    for (int i = 0; i < MAX_CONNS; i++)
+        if (conns[i].state == 3 && conns[i].lobby == l) seed_send(&conns[i], NP_SEED_HAVE, L, 0, NULL, 0);
 }
 
 /* ---- the enemies (NP_EV_OBJ_*), as Squadala's server runs them (github.com/daurosk/oot-remake-multiplayer, server/session.cpp:
@@ -703,6 +787,10 @@ static void leave(Conn *c) {
     objs_left(c, now_ms());
     c->state = 2, c->audience = 0, c->save = 0;
     dead_forget(l);
+    if (lobbies[l].seed_from == c->id) {   /* (gone while sending the lobby's seed: what it sent goes, the next may send theirs) */
+        say("%s left before its seed for lobby '%s' was whole: dropped", c->name, lobbies[l].name);
+        seed_drop_upload(&lobbies[l]);
+    }
     if (seeding) {   /* (gone before the lobby's save was whole: it starts again, from the next to have asked) */
         for (int k = 0; k < 6; k++) free(lobbies[l].save[k].k), free(lobbies[l].save[k].v);
         memset(lobbies[l].save, 0, sizeof lobbies[l].save);
@@ -763,6 +851,7 @@ static void enter(Conn *c, int l) {   /* (the proof good: in the lobby, its othe
     buf[NP_NAME + 1] = count;
     send_frame(c, NP_JOINED, buf, at, NULL, 0);
     send_frame(c, NP_RULES, &lobbies[l].rules, sizeof lobbies[l].rules, NULL, 0);
+    if (lobbies[l].rules.type == NP_LOBBY_RANDOMIZER) seed_send(c, NP_SEED_HAVE, &lobbies[l], 0, NULL, 0);   /* (its seed, or none yet) */
     to_lobby(l, c, NP_PEER_IN, me, sizeof me, NULL, 0);
     for (int i = 0; i < MAX_CONNS; i++)   /* (how everyone in the lobby looks) */
         if (&conns[i] != c && conns[i].state == 3 && conns[i].lobby == l && conns[i].appear_n)
@@ -1053,6 +1142,7 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
     case NP_SAVE: save_items(c, p, n); return;
     case NP_SAVE_ASK: save_ask(c); return;
     case NP_SAVE_SEEDED: save_seeded(c); return;
+    case NP_SEED: on_seed(c, p, n); return;
     default: send_error(c, NP_ERR_BAD, "a frame of an unknown type");
     }
 }
