@@ -46,8 +46,9 @@ enum {
     NP_SCENE = 14,    /* c->s: u32 scene (np_scene_id of the map's place, np_place: a place's maps for either age share it;
                          0 none: the title, a load), when it changes */
     NP_AUDIENCE = 15, /* s->c: u32 bits of the player ids in your scene (bit 1 << id), when it changes. None: send no poses */
-    NP_MOTION = 16,   /* c->s: NpMotion, then what changed in the animation (the game's netplay_anim.h), nothing when
-                         nothing did; s->c: u8 sender, the same. Every network tick while the audience is not empty; relayed
+    NP_MOTION = 16,   /* c->s: NpMotion, then the skeleton's whole pose (the game's host/netplay_skel.c, its first byte 0x82)
+                         or, without it, what changed in the animation (the game's netplay_anim.h), nothing when nothing did;
+                         s->c: u8 sender, the same. Every network tick while the audience is not empty; relayed
                          only within the sender's scene. Where the player is and how they move: nothing else */
     NP_EVENT = 17,    /* c->s: u16 kind (NP_EV_*), data; s->c: u8 sender, u16 kind, data. Relayed to the lobby's others, or
                          as its kind says */
@@ -89,7 +90,60 @@ enum {
                                too, from the last owner); the dead kept per map for whoever comes in, while anyone is in it */
     NP_EV_OBJ_DAMAGE = 8,   /* c->s->owner: hits our copy took, summed 100 ms (who: the cause): + NpObjHit; to its owner alone,
                                whatever the epoch */
+    /* the things a player throws or sets down (a bomb, a bombchu: host/netplay_shots.c), shown in the other games of that map,
+       as Squadala's co-op mod shows them (docs/spawns.md): NpObjs (the map), then its count NpShot. Relayed to the whole lobby
+       by every server (a kind it does not know); each game keeps those of its map */
+    NP_EV_SHOT = 9,
+    /* the rocks, boulders and cracked walls broken in a map (host/netplay_breaks.c): NpObjs (the map), then its count NpBreak;
+       sent by a game that saw them break, and its whole list again when another player comes into its scene. Relayed to the
+       whole lobby by every server (a kind it does not know); each game keeps those of its map */
+    NP_EV_BREAK = 10,
+    /* what a player's Link sounds (his voice, his sword, his items, the Ocarina's notes) by the game's own asset names
+       (host/netplay_sound.c): NpObjs (the map), then its count NpSound; each game plays them on that player's puppet. Relayed
+       to the whole lobby by every server (a kind it does not know); each game keeps those of its map */
+    NP_EV_SOUND = 11,
+    /* the bosses' groups (HOS_NETPLAY_BOSSES=1: host/netplay_bosses.h), as Squadala's co-op mod links a boss's parts to it
+       (OBJECT_GROUP: coop/protocol/messages.hpp, server/session.cpp on_object_group): c->s, the enemies' events' NpObjs (the
+       map), then its count NpObjGroup, each a part (the member) and the root it follows; an entry whose member is its root
+       says that member is on its own again. Sent right after HERE, with it: on a change and every 2 s. The server's alone
+       (never relayed): it takes a link only when the sender's HERE lists both; the member then has its root's owner, and a
+       hand-over moves the whole group. A server before relays it to the whole lobby (a kind it does not know): each game drops
+       it, and the bosses there are plain enemies (NP_OBJ_BOSS unknown) */
+    NP_EV_OBJ_GROUP = 12,
 };
+typedef struct {
+    uint8_t len;       /* (the name's length, 1 to NP_SOUND_NAME_MOST) */
+    uint8_t flags;     /* (NP_SOUND_OCARINA: an Ocarina note, the game's "Ocarina" sound user's) */
+    char name[54];     /* (the asset's name: letters, digits and '_'; not terminated) */
+} NpSound;
+_Static_assert(sizeof(NpSound) == 56, "NpSound is sent as it is: no padding");
+enum { NP_SOUND_OCARINA = 1 };
+#define NP_SOUND_NAME_MOST 54
+#define NP_SOUNDS_EVENT_MOST 32   /* (an event's entries at most) */
+typedef struct {
+    uint64_t key;      /* (its placement's hash: the map's Banc instance, the same in every game) */
+    uint8_t flags;     /* (NP_BREAK_LISTED: from a list given again, not a break just seen) */
+    uint8_t pad[7];
+} NpBreak;
+_Static_assert(sizeof(NpBreak) == 16, "NpBreak is sent as it is: no padding");
+enum { NP_BREAK_LISTED = 1 };
+#define NP_BREAKS_EVENT_MOST 64   /* (an event's entries at most) */
+typedef struct {
+    uint32_t id;       /* (the thrower's own count: with the event's sender, one thing in every game) */
+    uint8_t what;      /* (NP_SHOT_BOMB, NP_SHOT_BOMBCHU, NP_SHOT_BOOMERANG) */
+    uint8_t step;      /* (NP_SHOT_MOVE: where it is now, the first one makes it; NP_SHOT_BLOWN: it blew up there; NP_SHOT_GONE) */
+    uint8_t flags;     /* (NP_SHOT_HELD: in its thrower's hands) */
+    uint8_t pad;
+    float pos[3];
+    float rot[4];      /* (a quaternion: x, y, z, w) */
+    float vel[3];      /* (m/s) */
+    uint32_t seq;      /* (the thrower's entries of it, counted) */
+} NpShot;
+_Static_assert(sizeof(NpShot) == 52, "NpShot is sent as it is: no padding");
+enum { NP_SHOT_BOMB = 1, NP_SHOT_BOMBCHU = 2, NP_SHOT_BOOMERANG = 3 };
+enum { NP_SHOT_MOVE = 0, NP_SHOT_BLOWN = 1, NP_SHOT_GONE = 2 };
+enum { NP_SHOT_HELD = 1 };
+#define NP_SHOTS_MOST ((NP_MAX_PAYLOAD - 3 - 12) / sizeof(NpShot))   /* (an event's entries at most: its kind, the sender, NpObjs) */
 typedef struct {
     uint32_t scene;   /* (np_scene_id: the sender's, when it rose) */
     uint8_t key;      /* 0 a Bool (value: its name's hash), 1 a Bool64bitKey */
@@ -121,7 +175,9 @@ typedef struct {
     uint8_t pad[3];
 } NpObj;
 _Static_assert(sizeof(NpObj) == 16, "NpObj is sent as it is: no padding");
-enum { NP_OBJ_AWAKE = 1, NP_OBJ_IN_FIGHT = 2, NP_OBJ_TARGETING = 4 };   /* (HERE's flags; TARGETING from a copy: it chases our Link) */
+/* (HERE's flags; TARGETING from a copy: it chases our Link; BOSS: a boss's root, as host/netplay_bosses.h names them: the server
+   keeps its own rules for it and its group) */
+enum { NP_OBJ_AWAKE = 1, NP_OBJ_IN_FIGHT = 2, NP_OBJ_TARGETING = 4, NP_OBJ_BOSS = 8 };
 enum { NP_REMOVE_GONE = 0, NP_REMOVE_DEAD = 1 };
 enum { NP_OBJ_STATE_FIGHT = 1, NP_OBJ_STATE_ASLEEP = 4, NP_OBJ_STATE_ATTACKING = 16 };
 typedef struct {       /* how an enemy is in its owner's game (STATE, SAMPLE) */
@@ -147,12 +203,23 @@ typedef struct {       /* where it went (REMOVE) */
     uint32_t pad;
 } NpObjWhere;
 _Static_assert(sizeof(NpObjWhere) == 16, "NpObjWhere is sent as it is: no padding");
+typedef struct {       /* a boss's part and the root it follows (GROUP): each NpObj its key, kind and maker (epoch and who 0) */
+    NpObj member;
+    NpObj root;        /* (the member itself: on its own again) */
+    uint8_t flags;     /* (NP_GROUP_*) */
+    uint8_t pad[7];
+} NpObjGroup;
+_Static_assert(sizeof(NpObjGroup) == 40, "NpObjGroup is sent as it is: no padding");
+/* (BOSS: a boss's group; MANAGER: its root is Twinrova's battle manager (Enemy_KotakeKoumeBattleManager), whose group goes to
+   another only from an owner unfit to run it) */
+enum { NP_GROUP_BOSS = 1, NP_GROUP_MANAGER = 2 };
 /* an entry's size by its event's kind (0: not an enemies' event), and the most entries one event holds (the kind's 2 bytes, the
    sender's 1) */
 static inline size_t np_obj_entry(unsigned kind) {
     return kind == NP_EV_OBJ_HERE || kind == NP_EV_OBJ_OWNER || kind == NP_EV_OBJ_ASK ? sizeof(NpObj)
          : kind == NP_EV_OBJ_STATE || kind == NP_EV_OBJ_SAMPLE ? sizeof(NpObj) + sizeof(NpObjPose)
-         : kind == NP_EV_OBJ_REMOVE ? sizeof(NpObj) + sizeof(NpObjWhere) : kind == NP_EV_OBJ_DAMAGE ? sizeof(NpObj) + sizeof(NpObjHit) : 0;
+         : kind == NP_EV_OBJ_REMOVE ? sizeof(NpObj) + sizeof(NpObjWhere) : kind == NP_EV_OBJ_DAMAGE ? sizeof(NpObj) + sizeof(NpObjHit)
+         : kind == NP_EV_OBJ_GROUP ? sizeof(NpObjGroup) : 0;
 }
 #define NP_OBJS_MOST(kind) ((NP_MAX_PAYLOAD - 3 - sizeof(NpObjs)) / np_obj_entry(kind))
 
@@ -178,9 +245,14 @@ typedef struct {
    what is in hand: u8 count, then {u8 EquipmentUser slot, u8 flags (1 a placement follows, 2 a name), u16 the bone its piece
    hangs from, [12 s16: the piece's 3x4 placement from the bone in 1/4096; none, unturned at it], [u8 length, the piece's row
    name]} each, for each awake piece of the hand slots (what is put away sleeps). NP_APPEAR_LOOK u8 length, the character's id
-   (host/netplay_chars.c: "linkle"; none, Link). A reader skips a kind it does not know) */
+   (host/netplay_chars.c: "linkle"; 0 long, Link), then (when the section goes on) u8 count and the colours of the age played,
+   {u8 length, the launcher's part id ("kokiri", "boots": launcher LinkColors.cs, Linkle.cs), u8 r, g, b} each. A reader skips
+   a kind it does not know, and what a section has past what it reads) */
 enum { NP_APPEAR_GEAR = 1, NP_APPEAR_HANDS = 2, NP_APPEAR_LOOK = 3 };
 #define NP_LOOK_ID_MAX 24
+#define NP_LOOK_COLORS_MAX 24
+#define NP_LOOK_PART_MAX 24
+typedef struct { char part[NP_LOOK_PART_MAX]; uint8_t rgb[3]; } NpColor;
 #define NP_HANDS_MAX 320
 
 /* a rotation's rows as a quaternion, and back */
