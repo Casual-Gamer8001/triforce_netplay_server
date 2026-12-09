@@ -9,6 +9,10 @@
      test-client seed [host] [port]                  a randomizer lobby's seed: none at first, the first whole one kept (its hash
                                                      checked) and told to all, a second refused, a late joiner fetching it a part
                                                      at a time; a vanilla lobby has none
+     test-client seed-put LOBBY PASSWORD FILE [seconds] [host] [port]   a stand-in player who gives a randomizer lobby (made
+                                                     so if there is none) the seed file FILE (OOTRR's seed.ootrr) when it has
+                                                     none, then stays (who comes and goes printed)
+     test-client seed-get LOBBY PASSWORD OUT [host] [port]   a stand-in player who fetches a randomizer lobby's seed into OUT
      test-client peer LOBBY PASSWORD MAP [seconds] [host] [port]   a stand-in player in MAP (the game's map name, as its log
                                                      says): joins, sends a still pose at the tick while anyone shares the map,
                                                      and says what it hears (who joins, its audience, how many poses, where).
@@ -776,11 +780,103 @@ static int seed_check(void) {
     return 0;
 }
 
+/* ---- the lab's stand-ins: a player who gives a randomizer lobby a seed file, and one who fetches the lobby's ---- */
+static uint8_t *read_all(const char *path, size_t *n) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    static uint8_t buf[NP_SEED_MOST + 1];
+    *n = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    return *n && *n <= NP_SEED_MOST ? buf : NULL;
+}
+static void seed_name_of(const uint8_t *file, size_t n, char *out, size_t cap) {   /* ("seed": "..." of OOTRR's file) */
+    out[0] = 0;
+    for (size_t i = 0; i + 6 < n; i++) {
+        if (memcmp(file + i, "\"seed\"", 6)) continue;
+        size_t k = i + 6, w = 0;
+        while (k < n && (file[k] == ' ' || file[k] == ':')) k++;
+        if (k >= n || file[k] != '"') continue;
+        for (k++; k < n && file[k] != '"' && w + 1 < cap; k++) out[w++] = file[k] >= 0x20 && file[k] <= 0x7e ? (char)file[k] : '?';
+        out[w] = 0;
+        return;
+    }
+}
+static void print_hash(const char *what, const uint8_t h[32]) {
+    printf("%s ", what);
+    for (int i = 0; i < 8; i++) printf("%02x", h[i]);
+    printf("\n");
+}
+static int seed_put_mode(const char *lobby, const char *password, const char *path, int secs) {
+    size_t n, got;
+    const uint8_t *file = read_all(path, &n);
+    CHECK(file, "the seed file (1 to NP_SEED_MOST bytes)");
+    uint8_t hash[32];
+    char name[NP_NAME + 1];
+    crypto_blake2b(hash, 32, file, n), seed_name_of(file, n, name, sizeof name);
+    print_hash("our seed:", hash);
+    make_rules.type = NP_LOBBY_RANDOMIZER;
+    Client c;
+    NpSeedHead h;
+    connect_to(&c), hello(&c, "SeedHost");
+    CHECK(join(&c, lobby, password, &got) == NP_JOINED && joined_rules.type == NP_LOBBY_RANDOMIZER, "a randomizer lobby");
+    CHECK(seed_heard(&c, 3000, NP_SEED_HAVE, &h, &got), "the lobby's seed");
+    if (!h.size) {
+        seed_put(&c, file, (uint32_t)n, hash, name);
+        CHECK(seed_heard(&c, 5000, NP_SEED_HAVE, &h, &got) && h.size == n && !memcmp(h.hash, hash, 32), "ours is the lobby's");
+        printf("sent: '%s', %zu bytes: the lobby's now\n", name, n);
+    } else print_hash("the lobby has one already:", h.hash);
+    fflush(stdout);
+    const long long until = now_ms() + secs * 1000LL;
+    while (now_ms() < until) {   /* (here, as a player would be: who comes and goes; pings answered) */
+        uint8_t t, *pl;
+        if (!recv_frame(&c, 1000, &t, &pl, &got)) continue;
+        if (t == NP_PEER_IN && got == 1 + NP_NAME) printf("in: %.*s\n", NP_NAME, (const char *)pl + 1);
+        else if (t == NP_PEER_OUT && got == 1) printf("out: player %d\n", pl[0]);
+        else if (t == NP_PING && got == 4) send_frame(&c, NP_PONG, pl, 4);
+        fflush(stdout);
+    }
+    return 0;
+}
+static int seed_get_mode(const char *lobby, const char *password, const char *out) {
+    size_t got;
+    Client c;
+    NpSeedHead h;
+    connect_to(&c), hello(&c, "SeedFetch");
+    CHECK(join(&c, lobby, password, &got) == NP_JOINED && joined_rules.type == NP_LOBBY_RANDOMIZER, "a randomizer lobby");
+    CHECK(seed_heard(&c, 3000, NP_SEED_HAVE, &h, &got) && h.size, "the lobby has a seed");
+    const uint32_t size = h.size;
+    uint8_t hash[32], mine[32];
+    memcpy(hash, h.hash, 32);
+    static uint8_t file[NP_SEED_MOST];
+    for (uint32_t at = 0; at < size;) {
+        seed_part(&c, NP_SEED_GET, file, size, hash, "", at, 0);
+        CHECK(seed_heard(&c, 3000, NP_SEED_PART, &h, &got) && h.at == at && got, "a part");
+        memcpy(file + at, frame_buf + sizeof h, got), at += (uint32_t)got;
+    }
+    crypto_blake2b(mine, 32, file, size);
+    CHECK(!memcmp(mine, hash, 32), "the fetched seed's hash");
+    FILE *f = fopen(out, "wb");
+    CHECK(f && fwrite(file, 1, size, f) == size && !fclose(f), "the fetched seed written");
+    printf("fetched '%.*s', %u bytes\n", NP_NAME, h.name, size);
+    print_hash("its hash:", hash);
+    return 0;
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
+    if (argc >= 5 && !strcmp(argv[1], "seed-put")) {
+        if (argc > 6) host = argv[6];
+        if (argc > 7) port = argv[7];
+        return seed_put_mode(argv[2], argv[3], argv[4], argc > 5 ? atoi(argv[5]) : 60);
+    }
+    if (argc >= 5 && !strcmp(argv[1], "seed-get")) {
+        if (argc > 5) host = argv[5];
+        if (argc > 6) port = argv[6];
+        return seed_get_mode(argv[2], argv[3], argv[4]);
+    }
     if (argc >= 2 && !strcmp(argv[1], "seed")) {
         if (argc > 2) host = argv[2];
         if (argc > 3) port = argv[3];
@@ -812,7 +908,8 @@ int main(int argc, char **argv) {
             }
         return save_mode(argv[2], argv[3], nb, argv + 4);
     }
-    fprintf(stderr, "usage: %s smoke [host] [port] | objs [host] [port] | seed [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port] | save LOBBY PASSWORD "
+    fprintf(stderr, "usage: %s smoke [host] [port] | objs [host] [port] | seed [host] [port] | seed-put LOBBY PASSWORD FILE [seconds] [host] [port] | "
+                    "seed-get LOBBY PASSWORD OUT [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port] | save LOBBY PASSWORD "
                     "[f:HASH|k:KEY|d:HASH|s:HASH:STEP|a:HASH:CHANGE|v:HASH:VALUE...] [-- host port]\n", argv[0]);
     return 2;
 }
