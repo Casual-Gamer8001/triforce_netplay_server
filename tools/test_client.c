@@ -6,6 +6,16 @@
                                                      alone, hits to the owner, its owner leaving hands it over, the dead given to
                                                      a late player, a nearer player asked for, a paused owner's ask answered by
                                                      its last sample
+     test-client boss [host] [port]                  the bosses' owners (NP_OBJ_BOSS, GROUP; about 40 s): a link taken only from
+                                                     a game that has both (a chain cut short), a fresh part at once to its root's
+                                                     owner, a part asked over to it, the group moved whole (a part the new
+                                                     owner's game has not left), no nearer player, a hit that takes life kept, a
+                                                     stun's hand-over (not by a paused player, nor within 6 s of the owner's own
+                                                     hit on the boss or that part, nor 8 s of the last change; never Twinrova's
+                                                     battle manager's group), a paused owner 2 s, a dead one at once, the finish
+                                                     kept, an owner's own event (not while the boss attacks or its pose changes),
+                                                     the 60 s fight a part's hit marks for its group, a root linked under another
+                                                     taking its parts along
      test-client seed [host] [port]                  a randomizer lobby's seed: none at first, the first whole one kept (its hash
                                                      checked) and told to all, a second refused, a late joiner fetching it a part
                                                      at a time; a vanilla lobby has none
@@ -862,6 +872,332 @@ static int seed_get_mode(const char *lobby, const char *password, const char *ou
     return 0;
 }
 
+/* the bosses (NP_OBJ_BOSS, GROUP), as src/server.c runs them */
+static void wait_ms(int ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000};
+    nanosleep(&t, NULL);
+#endif
+}
+static void boss_posed(uint8_t *out, uint64_t key, uint16_t epoch, int32_t life, int32_t most) {   /* (at x 0, with its most life) */
+    NpObjPose s;
+    obj_posed(out, key, epoch, 0, life);
+    memcpy(&s, out + sizeof(NpObj), sizeof s), s.most = most, memcpy(out + sizeof(NpObj), &s, sizeof s);
+}
+static void boss_here(Client *c, const uint64_t *keys, const uint8_t *flags, int n, uint8_t status) {   /* (all its game has) */
+    NpObj list[8];
+    for (int k = 0; k < n; k++) list[k] = obj_of(keys[k], 0, flags[k]);
+    objs_send(c, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, status, list, n);
+}
+static void boss_group(Client *c, uint64_t member, uint64_t root, uint8_t flags) {   /* (the member itself: on its own again) */
+    NpObjGroup g;
+    memset(&g, 0, sizeof g);
+    g.member = obj_of(member, 0, 0), g.root = obj_of(root, 0, 0), g.flags = flags;
+    objs_send(c, NP_EV_OBJ_GROUP, NP_VARIANT_CHILD, 0, &g, 1);
+}
+static void boss_hit(Client *c, uint64_t key, uint16_t epoch, int32_t amount) {   /* (a hit on our copy; 0 a stun) */
+    uint8_t buf[sizeof(NpObj) + sizeof(NpObjHit)];
+    NpObjHit hit;
+    memset(&hit, 0, sizeof hit);
+    hit.amount = amount;
+    const NpObj e = obj_of(key, epoch, 1);
+    memcpy(buf, &e, sizeof e), memcpy(buf + sizeof e, &hit, sizeof hit);
+    objs_send(c, NP_EV_OBJ_DAMAGE, NP_VARIANT_CHILD, 0, buf, 1);
+}
+static void boss_answer(Client *c, uint64_t key, uint16_t epoch, int32_t life, int32_t most) {   /* (an owner's STATE) */
+    uint8_t buf[sizeof(NpObj) + sizeof(NpObjPose)];
+    boss_posed(buf, key, epoch, life, most);
+    objs_send(c, NP_EV_OBJ_STATE, NP_VARIANT_CHILD, 0, buf, 1);
+}
+/* an owner's SAMPLE of one in a state (NP_OBJ_STATE_*) and an animation */
+static void boss_sample(Client *c, uint64_t key, uint16_t epoch, int32_t life, int32_t most, uint8_t state, const char *anim) {
+    uint8_t buf[sizeof(NpObj) + sizeof(NpObjPose)];
+    NpObjPose s;
+    boss_posed(buf, key, epoch, life, most);
+    memcpy(&s, buf + sizeof(NpObj), sizeof s);
+    s.state = state, s.anim_n = (uint8_t)strlen(anim), memcpy(s.anim, anim, s.anim_n);
+    memcpy(buf + sizeof(NpObj), &s, sizeof s);
+    objs_send(c, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 1);
+}
+/* the next enemies' event of a kind with an entry about one enemy within ms, to whom (who) and at what epoch (-1 any), any of its
+   entries (others passed over): 1 and that entry's pose (when it has one); 0 none */
+static int obj_heard_entry(Client *c, int ms, unsigned kind, uint64_t key, int who, int epoch, NpObjPose *pose) {
+    const long long until = now_ms() + ms;
+    const size_t es = np_obj_entry(kind);
+    uint8_t t, *pl;
+    size_t n;
+    while (now_ms() < until) {
+        if (!recv_frame(c, (int)(until - now_ms()), &t, &pl, &n)) return 0;
+        if (t != NP_EVENT || n < 3 + sizeof(NpObjs) || (unsigned)(pl[1] | pl[2] << 8) != kind) continue;
+        NpObjs h;
+        memcpy(&h, pl + 3, sizeof h);
+        if (n != 3 + sizeof h + h.count * es) continue;
+        for (uint16_t k = 0; k < h.count; k++) {
+            NpObj e;
+            memcpy(&e, pl + 3 + sizeof h + k * es, sizeof e);
+            if (e.key != key || (who >= 0 && e.who != who) || (epoch >= 0 && e.epoch != epoch)) continue;
+            if (pose && es == sizeof e + sizeof *pose) memcpy(pose, pl + 3 + sizeof h + k * es + sizeof e, sizeof *pose);
+            return 1;
+        }
+    }
+    return 0;
+}
+/* whether, within ms, one enemy's owner is asked to hand it over or it changes owner (others' events passed over) */
+static int obj_stirred(Client *c, int ms, uint64_t key) {
+    const long long until = now_ms() + ms;
+    uint8_t t, *pl;
+    size_t n;
+    while (now_ms() < until) {
+        if (!recv_frame(c, (int)(until - now_ms()), &t, &pl, &n)) return 0;
+        if (t != NP_EVENT || n < 3 + sizeof(NpObjs)) continue;
+        const unsigned kind = (unsigned)(pl[1] | pl[2] << 8);
+        NpObjs h;
+        memcpy(&h, pl + 3, sizeof h);
+        if ((kind != NP_EV_OBJ_ASK && kind != NP_EV_OBJ_OWNER) || n != 3 + sizeof h + h.count * np_obj_entry(kind)) continue;
+        for (uint16_t k = 0; k < h.count; k++) {
+            NpObj e;
+            memcpy(&e, pl + 3 + sizeof h + k * sizeof e, sizeof e);
+            if (e.key == key) return 1;
+        }
+    }
+    return 0;
+}
+/* the ASKs one player hears in ms (two players' places given every 400 ms: p NULL none), each one's enemy and to whom, up to
+   most: their count */
+static int asks_heard(Client *c, int ms, Client *p, float px, Client *q, float qx, uint64_t *keys, uint8_t *to, int most) {
+    const long long until = now_ms() + ms;
+    long long placed = 0;
+    int got = 0;
+    uint8_t t, *pl;
+    size_t n;
+    while (now_ms() < until) {
+        if (p && now_ms() - placed >= 400) at_place(p, px), at_place(q, qx), placed = now_ms();
+        const long long left = until - now_ms(), next = p ? placed + 400 - now_ms() : left;
+        if (!recv_frame(c, (int)(left < next ? left : next), &t, &pl, &n)) continue;
+        if (t != NP_EVENT || n < 3 + sizeof(NpObjs) || (unsigned)(pl[1] | pl[2] << 8) != NP_EV_OBJ_ASK) continue;
+        NpObjs h;
+        memcpy(&h, pl + 3, sizeof h);
+        if (n != 3 + sizeof h + h.count * sizeof(NpObj)) continue;
+        for (uint16_t k = 0; k < h.count && got < most; k++) {
+            NpObj e;
+            memcpy(&e, pl + 3 + sizeof h + k * sizeof e, sizeof e);
+            keys[got] = e.key, to[got] = e.who, got++;
+        }
+    }
+    return got;
+}
+static int asked(const uint64_t *keys, const uint8_t *to, int n, uint64_t key, int who) {   /* (who -1: to anyone) */
+    for (int k = 0; k < n; k++)
+        if (keys[k] == key && (who < 0 || to[k] == who)) return 1;
+    return 0;
+}
+
+static int boss_check(void) {
+    Client a, b, c, d;
+    size_t n;
+    NpObjPose s;
+    uint64_t keys[64];
+    uint8_t to[64], buf[4 * (sizeof(NpObj) + sizeof(NpObjPose))];
+    const size_t ps = sizeof(NpObj) + sizeof(NpObjPose);
+    int k;
+    /* (a lobby of its own for the fight's 60 s, checked last: Dara's boss R3, Twinrova's battle manager, and its part P4 her game
+       made; its part P3 Cass's game made; a plain one E3) */
+    const uint64_t r3 = 0xb055000000000003ULL, e3 = 0xe000000000000003ULL, p4 = 0xb0550000000000b4ULL, p3 = 0xb0550000000000b3ULL;
+    const uint64_t lock_keys[4] = {r3, e3, p4, p3};
+    const uint8_t lock_flags[4] = {NP_OBJ_AWAKE | NP_OBJ_BOSS, NP_OBJ_AWAKE, NP_OBJ_AWAKE, NP_OBJ_AWAKE};
+    connect_to(&c), hello(&c, "Cass");
+    CHECK(join(&c, "boss-lock", "a long secret", &n) == NP_JOINED, "Cass makes the second lobby");
+    connect_to(&d), hello(&d, "Dara");
+    CHECK(join(&d, "boss-lock", "a long secret", &n) == NP_JOINED, "Dara joins it");
+    scene(&c, "HyruleField"), scene(&d, "HyruleField");
+    boss_here(&d, lock_keys, lock_flags, 3, 0);
+    CHECK(obj_heard_entry(&d, 3000, NP_EV_OBJ_OWNER, r3, d.id, 0, NULL), "Dara's boss, hers");
+    boss_here(&c, lock_keys, lock_flags, 4, 0);
+    CHECK(obj_heard_entry(&c, 3000, NP_EV_OBJ_OWNER, p3, c.id, 0, NULL), "the part Cass's game made, hers");
+    boss_here(&d, lock_keys, lock_flags, 4, 0);
+    CHECK(obj_heard_entry(&d, 3000, NP_EV_OBJ_OWNER, p3, c.id, 0, NULL) && obj_heard_entry(&d, 3000, NP_EV_OBJ_OWNER, p3, c.id, 0, NULL),
+          "Dara's game has it too");
+    boss_group(&d, p4, r3, NP_GROUP_BOSS | NP_GROUP_MANAGER), boss_group(&c, p3, r3, NP_GROUP_BOSS | NP_GROUP_MANAGER);
+    CHECK(obj_heard_entry(&d, 400, NP_EV_OBJ_OWNER, p3, d.id, 1, NULL), "a part first listed 3 s ago or less: at once to its root's owner");
+    boss_posed(buf, r3, 0, 20, 30), boss_posed(buf + ps, e3, 0, 5, 10), boss_posed(buf + 2 * ps, p3, 1, 4, 10);
+    boss_posed(buf + 3 * ps, p4, 0, 4, 10);
+    objs_send(&d, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 4);
+    CHECK(obj_heard_entry(&c, 3000, NP_EV_OBJ_SAMPLE, p3, -1, 1, NULL), "the part's owner's samples relayed");
+    boss_hit(&c, p3, 1, 2), boss_hit(&c, e3, 0, 1);   /* (the hit on P3 marks its group's fight, 60 s, P4's too; the plain one's 12 s) */
+    CHECK(obj_heard_entry(&d, 3000, NP_EV_OBJ_DAMAGE, p3, -1, -1, NULL) && obj_heard_entry(&d, 3000, NP_EV_OBJ_DAMAGE, e3, -1, -1, NULL),
+          "the hits to their owner");
+    const long long lock_at = now_ms();
+    boss_hit(&c, p3, 1, 0);   /* (a stun nothing else holds back: never changed, no hit of its owner's) */
+    CHECK(obj_heard_entry(&d, 3000, NP_EV_OBJ_DAMAGE, p3, -1, -1, NULL), "a stun on a part to its owner");
+    CHECK(asks_heard(&d, 700, NULL, 0, NULL, 0, keys, to, 64) == 0, "Twinrova's battle manager's group: no stun moves it");
+
+    /* (Tyler's bosses R and Z and a plain one E; the parts P1 and P2 Amber's game made, and P5, which her game alone has) */
+    const uint64_t r = 0xb0550000000000a1ULL, e = 0xe000000000000001ULL, z = 0xb0550000000000c1ULL, p1 = 0xb0550000000000b1ULL,
+                   p2 = 0xb0550000000000b2ULL, p5 = 0xb0550000000000b5ULL;
+    const uint64_t all[6] = {r, e, z, p1, p2, p5};
+    const uint8_t flags[6] = {NP_OBJ_AWAKE | NP_OBJ_BOSS, NP_OBJ_AWAKE, NP_OBJ_AWAKE | NP_OBJ_BOSS, NP_OBJ_AWAKE, NP_OBJ_AWAKE, NP_OBJ_AWAKE};
+    connect_to(&a), hello(&a, "Amber");
+    CHECK(join(&a, "boss", "a long secret", &n) == NP_JOINED, "Amber makes the lobby");
+    connect_to(&b), hello(&b, "Tyler");
+    CHECK(join(&b, "boss", "a long secret", &n) == NP_JOINED, "Tyler joins it");
+    scene(&a, "HyruleField"), scene(&b, "HyruleField");
+    boss_here(&b, all, flags, 3, 0);
+    CHECK(obj_heard_entry(&b, 3000, NP_EV_OBJ_OWNER, z, b.id, 0, NULL), "Tyler's, his");
+    boss_here(&a, all + 3, flags + 3, 3, 0);
+    CHECK(obj_heard_entry(&a, 3000, NP_EV_OBJ_OWNER, p2, a.id, 0, NULL), "the parts Amber's game made, hers");
+    boss_here(&b, all, flags, 4, 0);
+    CHECK(obj_heard_entry(&b, 3000, NP_EV_OBJ_OWNER, p1, a.id, 0, NULL) && obj_heard_entry(&b, 3000, NP_EV_OBJ_OWNER, p1, a.id, 0, NULL),
+          "Tyler's game has P1 too");
+    boss_group(&a, p1, r, NP_GROUP_BOSS);
+    CHECK(!obj_heard_entry(&b, 500, NP_EV_OBJ_OWNER, p1, b.id, -1, NULL), "a link from a game that has not the root: refused");
+    boss_group(&b, p2, r, NP_GROUP_BOSS);
+    boss_here(&a, all, flags, 6, 0), boss_here(&b, all, flags, 5, 0);
+    CHECK(obj_heard_entry(&a, 3000, NP_EV_OBJ_OWNER, z, b.id, 0, NULL) && obj_heard_entry(&b, 3000, NP_EV_OBJ_OWNER, p2, a.id, 0, NULL),
+          "both games have them all but P5");
+    CHECK(!obj_heard_entry(&a, 600, NP_EV_OBJ_ASK, p2, -1, -1, NULL), "a link from a game that has not the part: refused");
+    boss_group(&a, p1, r, NP_GROUP_BOSS), boss_group(&a, p5, r, NP_GROUP_BOSS);
+    CHECK(obj_heard_entry(&b, 400, NP_EV_OBJ_OWNER, p1, b.id, 1, NULL), "a part first listed 3 s ago or less: at once to its root's owner");
+    CHECK(!obj_stirred(&a, 600, p5), "a part its root's owner's game has not: neither moved nor asked over to it");
+
+    /* (Amber 5 m from them, Tyler 100 m: the plain one asked over to her, the bosses not) */
+    boss_posed(buf, r, 0, 20, 30), boss_posed(buf + ps, e, 0, 5, 10), boss_posed(buf + 2 * ps, z, 0, 50, 60);
+    boss_posed(buf + 3 * ps, p1, 1, 8, 10);
+    objs_send(&b, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 4);
+    k = asks_heard(&b, 5000, &a, 5, &b, 100, keys, to, 64);
+    CHECK(asked(keys, to, k, e, a.id), "a plain one: asked over to the nearer player");
+    CHECK(!asked(keys, to, k, r, -1) && !asked(keys, to, k, z, -1), "a boss: no nearer player takes it");
+
+    /* (a part linked to a part that follows a root of another owner: it follows that root (a chain cut short), its owner asked to
+       hand it over) */
+    boss_group(&a, p2, p1, NP_GROUP_BOSS);
+    CHECK(obj_heard_entry(&a, 3000, NP_EV_OBJ_ASK, p2, b.id, 0, NULL), "a part follows its root's owner: its owner asked");
+    boss_answer(&a, p2, 0, 4, 10);
+    CHECK(obj_heard_entry(&b, 3000, NP_EV_OBJ_STATE, p2, -1, 1, &s) && s.life == 4 && obj_heard_entry(&b, 3000, NP_EV_OBJ_OWNER, p2, b.id, 1, NULL),
+          "and handed over with its state");
+
+    /* (a hit that takes life: to its owner, the boss kept) */
+    boss_hit(&a, r, 0, 5);
+    CHECK(obj_heard_entry(&b, 3000, NP_EV_OBJ_DAMAGE, r, -1, -1, NULL), "a hit on a boss's copy to its owner");
+    CHECK(!obj_heard_entry(&b, 700, NP_EV_OBJ_ASK, r, -1, -1, NULL), "a hit that takes life never moves a boss");
+
+    /* (its owner's own hit, its life down with no hit just before: for 6 s no stun moves it, a stun on a part of it neither; nor a
+       stun on a part within 6 s of its owner's own hit on that part) */
+    wait_ms(1100);
+    boss_posed(buf, r, 0, 15, 30), objs_send(&b, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 1);
+    const long long hit_at = now_ms();
+    CHECK(obj_heard_entry(&a, 3000, NP_EV_OBJ_SAMPLE, r, -1, 0, &s) && s.life == 15, "its owner's own hit sampled");
+    boss_hit(&a, p1, 1, 0);
+    const long long stun_at = now_ms();
+    CHECK(obj_heard_entry(&b, 3000, NP_EV_OBJ_DAMAGE, p1, -1, -1, NULL), "a stun on a part to its owner");
+    CHECK(!obj_heard_entry(&b, 700, NP_EV_OBJ_ASK, r, -1, -1, NULL), "a stun on a part within 6 s of its owner's own hit on the boss: kept");
+    while (now_ms() < stun_at + 1200) wait_ms(50);
+    boss_posed(buf, p1, 1, 6, 10), objs_send(&b, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 1);
+    const long long part_hit_at = now_ms();
+    CHECK(obj_heard_entry(&a, 3000, NP_EV_OBJ_SAMPLE, p1, -1, 1, &s) && s.life == 6, "its owner's own hit on the part sampled");
+    while (now_ms() < hit_at + 6300) wait_ms(50);
+    boss_hit(&a, p1, 1, 0);
+    CHECK(obj_heard_entry(&b, 3000, NP_EV_OBJ_DAMAGE, p1, -1, -1, NULL) && !obj_heard_entry(&b, 700, NP_EV_OBJ_ASK, r, -1, -1, NULL),
+          "6 s after its owner's own hit on the boss, a stun on a part within 6 s of its own hit on that part: kept");
+
+    /* (6 s on, a stun by a player who has just paused: kept; then a stun on one of its parts: the boss to the stunner, and its
+       parts with it) */
+    while (now_ms() < part_hit_at + 6300) wait_ms(50);
+    boss_here(&a, all, flags, 6, NP_PLAYER_PAUSED), boss_hit(&a, p1, 1, 0);
+    CHECK(obj_heard_entry(&b, 3000, NP_EV_OBJ_DAMAGE, p1, -1, -1, NULL) && !obj_heard_entry(&b, 700, NP_EV_OBJ_ASK, r, -1, -1, NULL),
+          "a stun by a paused player: kept");
+    boss_here(&a, all, flags, 6, 0), boss_hit(&a, p1, 1, 0);
+    CHECK(obj_heard_entry(&b, 3000, NP_EV_OBJ_ASK, r, a.id, 0, NULL), "a stun on a part: its root asked over to the stunner");
+    boss_answer(&b, r, 0, 15, 30);
+    CHECK(obj_heard_entry(&a, 3000, NP_EV_OBJ_STATE, r, -1, 1, &s) && s.life == 15, "the stunner given its state");
+    CHECK(obj_heard_entry(&a, 3000, NP_EV_OBJ_OWNER, r, a.id, 1, NULL) && obj_heard_entry(&a, 400, NP_EV_OBJ_OWNER, p1, a.id, 2, NULL) &&
+          obj_heard_entry(&a, 400, NP_EV_OBJ_OWNER, p2, a.id, 2, NULL), "its parts with it, at once");
+
+    /* (a stun within 8 s of its last change: kept) */
+    boss_hit(&b, r, 1, 0);
+    CHECK(obj_heard_entry(&a, 3000, NP_EV_OBJ_DAMAGE, r, -1, -1, NULL), "a stun to its new owner");
+    CHECK(!obj_heard_entry(&a, 700, NP_EV_OBJ_ASK, r, -1, -1, NULL), "a stun within 8 s of its last change: kept");
+
+    /* (an owner paused 2 s gives up a boss, out of a fight too (a plain one: 6 s)) */
+    boss_here(&b, all, flags, 5, NP_PLAYER_PAUSED);
+    CHECK(!obj_heard_entry(&b, 1500, NP_EV_OBJ_ASK, z, -1, -1, NULL), "a paused owner keeps a boss 2 s");
+    CHECK(obj_heard_entry(&b, 1500, NP_EV_OBJ_ASK, z, a.id, 0, NULL), "then it is asked over");
+    boss_answer(&b, z, 0, 50, 60);
+    CHECK(obj_heard_entry(&a, 3000, NP_EV_OBJ_OWNER, z, a.id, 1, NULL), "to the other");
+    boss_here(&b, all, flags, 5, 0);
+    wait_ms(200);
+
+    /* (a dead owner gives up a boss at once (a plain one out of a fight: 10 s); a boss in its finish (life 0, by its last sample or
+       its owner's answer) to nobody) */
+    boss_posed(buf, r, 1, 0, 30), objs_send(&a, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 1);
+    boss_here(&a, all, flags, 6, NP_PLAYER_DEAD);
+    k = asks_heard(&a, 1200, NULL, 0, NULL, 0, keys, to, 64);
+    CHECK(asked(keys, to, k, z, b.id), "a dead owner: a boss asked over at once");
+    CHECK(!asked(keys, to, k, e, -1), "a plain one out of a fight: not yet");
+    CHECK(!asked(keys, to, k, r, -1), "a boss in its finish: kept");
+    boss_answer(&a, z, 1, 50, 60);
+    boss_posed(buf, r, 1, 5, 30), objs_send(&a, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 1);
+    CHECK(obj_heard_entry(&a, 1500, NP_EV_OBJ_ASK, r, b.id, 1, NULL), "its life back: asked over");
+    boss_answer(&a, r, 1, 0, 30);
+    CHECK(!obj_heard_entry(&b, 1200, NP_EV_OBJ_OWNER, r, -1, -1, NULL), "its owner's answer in its finish: kept");
+    boss_posed(buf, r, 1, 5, 30), objs_send(&a, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 1);
+    CHECK(obj_heard_entry(&a, 1500, NP_EV_OBJ_ASK, r, b.id, 1, NULL), "its life back again: asked over");
+    boss_answer(&a, r, 1, 5, 30);
+    CHECK(obj_heard_entry(&b, 3000, NP_EV_OBJ_OWNER, r, b.id, 2, NULL) && obj_heard_entry(&b, 400, NP_EV_OBJ_OWNER, p1, b.id, 3, NULL) &&
+          obj_heard_entry(&b, 400, NP_EV_OBJ_OWNER, p2, b.id, 3, NULL), "with its parts");
+    CHECK(!obj_stirred(&a, 700, p5), "but not a part the new owner's game has not");
+    boss_here(&a, all, flags, 6, 0);
+
+    /* (an owner 3 s in an event of its own gives up a boss to a game in none, but not one attacking or whose pose (life or
+       animation) changed 3 s ago or less; to a game in one, never) */
+    boss_here(&b, all, flags, 5, NP_PLAYER_EVENT), boss_here(&a, all, flags, 6, NP_PLAYER_EVENT);
+    boss_sample(&b, z, 2, 50, 60, NP_OBJ_STATE_ATTACKING, "");
+    k = asks_heard(&b, 3800, NULL, 0, NULL, 0, keys, to, 64);
+    CHECK(!asked(keys, to, k, r, -1) && !asked(keys, to, k, z, -1), "both games in an event: a boss kept");
+    boss_sample(&b, r, 2, 5, 30, 0, "Attack1"), boss_here(&a, all, flags, 6, 0);
+    k = asks_heard(&b, 2600, NULL, 0, NULL, 0, keys, to, 64);
+    CHECK(!asked(keys, to, k, r, -1), "a game in none: a boss whose pose changed 3 s ago or less kept");
+    CHECK(!asked(keys, to, k, z, -1), "and one attacking");
+    boss_sample(&b, z, 2, 50, 60, 0, "");
+    k = asks_heard(&b, 1700, NULL, 0, NULL, 0, keys, to, 64);
+    CHECK(asked(keys, to, k, r, a.id) && asked(keys, to, k, z, a.id), "its owner 3 s in an event: asked over to a game in none");
+    boss_answer(&b, r, 2, 5, 30), boss_answer(&b, z, 2, 50, 60);
+    CHECK(obj_heard_entry(&a, 3000, NP_EV_OBJ_OWNER, r, a.id, 3, NULL), "handed over");
+    const long long moved_at = now_ms();
+    boss_here(&b, all, flags, 5, 0);
+
+    /* (16 s on: the parts, on their own again, keep their group's 60 s fight, which a part's hit marked (no nearer player takes
+       them); the plain one's 12 s over) */
+    while (now_ms() < lock_at + 16000) wait_ms(50);
+    boss_group(&d, p3, p3, 0), boss_group(&d, p4, p4, 0);
+    k = asks_heard(&d, 4500, &c, 5, &d, 100, keys, to, 64);
+    CHECK(asked(keys, to, k, e3, c.id), "a plain one 12 s after its fight: asked over to the nearer player");
+    CHECK(!asked(keys, to, k, p3, -1) && !asked(keys, to, k, p4, -1) && !asked(keys, to, k, r3, -1),
+          "a boss's fight, which a hit on one of its parts marks for the whole group: 60 s");
+
+    /* (a stun 8 s after the boss's last change of owner: to the stunner again) */
+    while (now_ms() < moved_at + 8200) wait_ms(50);
+    boss_hit(&b, r, 3, 0);
+    CHECK(obj_heard_entry(&a, 3000, NP_EV_OBJ_ASK, r, b.id, 3, NULL), "a stun 8 s after its last change: asked over to the stunner");
+    boss_answer(&a, r, 3, 5, 30);
+    CHECK(obj_heard_entry(&b, 3000, NP_EV_OBJ_OWNER, r, b.id, 4, NULL) && obj_heard_entry(&b, 400, NP_EV_OBJ_OWNER, p1, b.id, 5, NULL) &&
+          obj_heard_entry(&b, 400, NP_EV_OBJ_OWNER, p2, b.id, 5, NULL), "with its parts");
+
+    /* (a root linked to another root of another owner, as Twinrova to her battle manager: its parts follow that one too, all
+       asked over at once) */
+    boss_group(&b, r, z, NP_GROUP_BOSS);
+    CHECK(obj_heard_entry(&b, 1500, NP_EV_OBJ_ASK, r, a.id, 4, NULL) && obj_heard_entry(&b, 150, NP_EV_OBJ_ASK, p1, a.id, 5, NULL) &&
+          obj_heard_entry(&b, 150, NP_EV_OBJ_ASK, p2, a.id, 5, NULL), "a root linked to another: its parts follow that one, at once");
+    printf("ok: a boss's links taken only from a game that has both (a chain cut short), a fresh part at once to its root's owner, a "
+           "part asked over to it, the group moved whole at once (not a part the new owner's game has not), no nearer player for a "
+           "boss, a hit that takes life kept, a stun's hand-over but not by a paused player, nor within 6 s of its owner's own hit "
+           "on the boss or that part, nor 8 s of its last change, none for Twinrova's battle manager's group, a paused owner 2 s, a "
+           "dead one at once, its finish kept, an owner's own event (not while the boss attacks or its pose changes), the 60 s "
+           "fight a part's hit marks for its group, a root linked under another with its parts\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -892,6 +1228,11 @@ int main(int argc, char **argv) {
         if (argc > 3) port = argv[3];
         return objs_check();
     }
+    if (argc >= 2 && !strcmp(argv[1], "boss")) {
+        if (argc > 2) host = argv[2];
+        if (argc > 3) port = argv[3];
+        return boss_check();
+    }
     if (argc >= 5 && !strcmp(argv[1], "peer")) {
         if (argc > 6) host = argv[6];
         if (argc > 7) port = argv[7];
@@ -908,7 +1249,7 @@ int main(int argc, char **argv) {
             }
         return save_mode(argv[2], argv[3], nb, argv + 4);
     }
-    fprintf(stderr, "usage: %s smoke [host] [port] | objs [host] [port] | seed [host] [port] | seed-put LOBBY PASSWORD FILE [seconds] [host] [port] | "
+    fprintf(stderr, "usage: %s smoke [host] [port] | objs [host] [port] | boss [host] [port] | seed [host] [port] | seed-put LOBBY PASSWORD FILE [seconds] [host] [port] | "
                     "seed-get LOBBY PASSWORD OUT [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port] | save LOBBY PASSWORD "
                     "[f:HASH|k:KEY|d:HASH|s:HASH:STEP|a:HASH:CHANGE|v:HASH:VALUE...] [-- host port]\n", argv[0]);
     return 2;

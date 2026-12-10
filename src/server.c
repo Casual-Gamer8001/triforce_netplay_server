@@ -10,8 +10,9 @@
    steps, counts' changes, values) are kept by the lobby, each once (a step: the furthest; a count: the changes summed; a
    value: the last), and only what is new goes to the others in the save (a count: to everyone, as its sum). A lobby's
    rules (CREATE's) go to each who joins. The enemies of each map (NP_EV_OBJ_*): one owner each, picked here, whose samples and
-   removals go to the map's others and to whom the hits on copies go; the dead kept for whoever comes in (below). Every frame is
-   checked for its size and its state; a connection over its byte rate is closed.
+   removals go to the map's others and to whom the hits on copies go; the dead kept for whoever comes in; a boss's parts with
+   their boss (GROUP), under the bosses' own rules (below). Every frame is checked for its size and its state; a connection
+   over its byte rate is closed.
 
    Usage: triforce-coop-server [--port N] [--bind ADDR] [--max-lobbies N] */
 #ifdef _WIN32
@@ -71,7 +72,7 @@ typedef struct {
     uint8_t appear[NP_APPEAR_MAX];      /* (its look as it last sent it: given to whoever joins) */
     int save;                           /* (0 not asked; 1 waiting for the seeder; 2 seeding; 3 in the save) */
     uint8_t variant, status;            /* (its map's variant of the scene's place and its NP_PLAYER_*, as its enemies' HERE says) */
-    long long paused_at, dead_at;       /* (since when it is paused, dead: 0 not) */
+    long long paused_at, dead_at, event_at;   /* (since when it is paused, dead, in an event (a cutscene): 0 not) */
     float pos[3];                       /* (where its Link is, as its last motion said, and when: the enemies' nearest player) */
     long long pos_at;
     size_t appear_n;
@@ -154,6 +155,14 @@ typedef struct {
     long long hit_at;
     int has_pose;
     NpObjPose pose;                     /* (its owner's last sample) */
+    /* (the bosses': a boss's root, as a HERE flagged it (NP_OBJ_BOSS); in a boss's group, as its last GROUP said
+       (NP_GROUP_BOSS); the root of Twinrova's battle manager's group (NP_GROUP_MANAGER); the root it follows, found by its key,
+       kind and maker in its own map) */
+    uint8_t boss, in_boss, manager, has_root;
+    uint8_t root_kind, root_maker;
+    uint64_t root_key;
+    long long first_at, move_at;        /* (when it was first listed; its pose's last change of animation or life) */
+    long long owner_hit_at;             /* (its owner's own last hit: its life fell with no DAMAGE just before) */
 } Obj;
 /* a lobby map's enemy killed, kept while anyone is in its scene: given to whoever lists it and did not see it die; one who saw it
    die and dropped it, listing it again, has it back (it came back) */
@@ -381,6 +390,21 @@ static void on_seed(Conn *c, const uint8_t *p, size_t n) {
    last change), or when a player near hits it; never back to one who gave it up in the last 15 s, nor within 15 s of a change
    while its owner is within 20 m. A fight lasts 12 s from its last sign. A player's place is its last motion's (5 s at most) */
 #define FIGHT_MS 12000
+/* (Triforce) the bosses (HOS_NETPLAY_BOSSES=1 games: NP_OBJ_BOSS in HERE, GROUP), as Squadala's server runs them (session.cpp:
+   on_object_group 2371-2426, on_damage 2187-2210, mark_fight 2871-2889, keeps_finish 2904-2920, run_ownership 3284-3322;
+   issue 150, rows 149, 164 and 215), every rule keyed on those flags and links alone (every other enemy as above): a part
+   follows its root (GROUP: taken only when the sender's game has both), at once to its root's owner when first listed 3 s ago
+   or less, else asked over to it; a change of the root's owner takes the whole group. A boss's fight lasts 60 s, a part's is
+   its root's. A hit that takes life never moves a boss; a stun asks it over to the stunner, but not within 8 s of its last
+   change of owner, nor within 6 s of its owner's own hit, nor ever Twinrova's battle manager's group. A boss leaves a dead
+   owner at once, a paused one after 2 s, and an owner 3 s in an event of its own for a game in none (the boss neither
+   attacking nor in its finish, its pose unchanged as long); no nearer player takes it. No rule asks a boss over in its finish
+   (its root's life 0), but a part to its root's owner */
+#define BOSS_FIGHT_MS 60000
+#define BOSS_STUN_MS 8000       /* (no stun moves it within this of its last change of owner) */
+#define BOSS_HIT_HOLD_MS 6000   /* (nor within this of its owner's own hit) */
+#define BOSS_EVENT_MS 3000      /* (its owner in an event this long, its pose unchanged as long: to a game in none) */
+#define PART_FRESH_MS 3000      /* (a part first listed this lately goes to its root's owner at once) */
 static uint32_t here_seq;   /* (each HERE's mark on what it lists) */
 static uint32_t marks[OBJS_MOST];
 
@@ -428,20 +452,62 @@ static float obj_dist(const Conn *c, const Obj *o, long long now) {   /* (metres
     return sqrtf(dx * dx + dy * dy + dz * dz);
 }
 static int busy(const Conn *c) { return !c->scene || c->paused_at || c->dead_at; }
+/* (the bosses': whether one follows another (GROUP); the root it follows, NULL none or not kept; a boss's root or in a boss's
+   group) */
+static int follows(const Obj *m, const Obj *r) {
+    return m->has_root && m->root_key == r->key && m->root_kind == r->kind && m->root_maker == r->maker && m->scene == r->scene &&
+           m->variant == r->variant;
+}
+static Obj *obj_root(Lobby *lb, const Obj *o) {
+    if (!o->has_root) return NULL;
+    NpObj e;
+    memset(&e, 0, sizeof e);
+    e.key = o->root_key, e.kind = o->root_kind, e.maker = o->root_maker;
+    const int r = obj_find(lb, o->scene, o->variant, &e);
+    return r < 0 ? NULL : &lb->objs[r];
+}
+static int is_boss(const Obj *o) { return o->boss || o->in_boss; }
+/* (a group's fight is its root's, which a member's sign marks; a boss's lasts BOSS_FIGHT_MS) */
+static int in_fight(Lobby *lb, const Obj *o, long long now) {
+    const Obj *r = obj_root(lb, o);
+    return now < (r ? r : o)->fight_until;
+}
+static void mark_fight(Lobby *lb, Obj *o, long long now) {
+    Obj *r = obj_root(lb, o), *t = r ? r : o;
+    const long long until = now + (is_boss(o) || is_boss(t) ? BOSS_FIGHT_MS : FIGHT_MS);
+    if (t->fight_until < until) t->fight_until = until;
+}
+/* (on its own again, still in its group's fight: Squadala's unlink, session.cpp 3556-3568) */
+static void obj_unlink(Lobby *lb, Obj *o) {
+    const Obj *r = obj_root(lb, o);
+    if (r && o->fight_until < r->fight_until) o->fight_until = r->fight_until;
+    o->has_root = 0;
+}
+static int dying(const NpObjPose *p) { return p->life == 0 || (p->life < 0 && p->most > 0); }   /* (a lifeless one's: -1, most 0) */
+/* (row 215: a boss whose group's root is in its finish (its life gone, by the state given or its last sample) goes to nobody,
+   its death played by the game that runs it; but a part to its root's owner) */
+static int keeps_finish(Lobby *lb, const Obj *o, const NpObjPose *state, uint8_t to) {
+    const Obj *r = obj_root(lb, o), *t = r ? r : o;
+    if (!is_boss(o) && !is_boss(t)) return 0;
+    const NpObjPose *p = !r && state ? state : t->has_pose ? &t->pose : NULL;
+    return p && dying(p) && !(r && r->owner == to);
+}
 /* (whether a player may run it: in its map and having it, not paused 6 s nor dead 10 s; in a fight not dead at all, nor paused 2 s) */
 static int fit(const Conn *c, const Obj *o, long long now, int fight) {
     if (!c || !in_map(c, c->lobby, o->scene, o->variant) || !(o->here & (1u << c->id))) return 0;
     if (c->paused_at && now - c->paused_at >= (fight ? 2000 : 6000)) return 0;
     return !(c->dead_at && (fight || now - c->dead_at >= 10000));
 }
-/* (the next owner but its owner: the fit ones alone or any who has it; known places first, then the nearest, then the lowest id) */
-static uint8_t best_other(int l, const Obj *o, long long now, int fit_only) {
+/* (the next owner but its owner: the fit ones alone or any who has it, none in an event when no_event (a boss leaving an owner in
+   one); known places first, then the nearest, then the lowest id) */
+static uint8_t best_other(int l, const Obj *o, long long now, int fit_only, int no_event) {
     uint8_t best = 0;
     float bd = 0;
     for (int i = 0; i < MAX_CONNS; i++) {
         const Conn *c = &conns[i];
         if (!in_map(c, l, o->scene, o->variant) || c->id == o->owner || !(o->here & (1u << c->id))) continue;
-        if (fit_only && !fit(c, o, now, now < o->fight_until)) continue;
+        if (fit_only && !fit(c, o, now, is_boss(o) || in_fight(&lobbies[l], o, now))) continue;
+        if (no_event && c->event_at) continue;
         const float d = obj_dist(c, o, now);
         const int better = !best || (d >= 0 && bd < 0) || (d >= 0 && bd >= 0 && (d < bd || (d == bd && c->id < best))) ||
                            (d < 0 && bd < 0 && c->id < best);
@@ -460,12 +526,14 @@ static void announce(int l, const Obj *o) {   /* (its owner, to everyone in its 
     for (int i = 0; i < MAX_CONNS; i++)
         if (in_map(&conns[i], l, o->scene, o->variant)) objs_send(&conns[i], NP_SERVER_ID, NP_EV_OBJ_OWNER, o->scene, o->variant, &e, 1);
 }
-/* (the only change of owner: the epoch up; the new owner given how it is, then everyone told) */
+/* (the only change of owner: the epoch up; the new owner given how it is, then everyone told; a group's root takes its members
+   along, those the new owner's game has: Squadala's members follow their root, session.cpp 3284-3292) */
 static void change_owner(int l, Obj *o, uint8_t next, const NpObjPose *state, long long now) {
     o->prev_owner = o->owner;
     if (o->owner) o->gave_up[o->owner] = now;
     if (next) o->gave_up[next] = 0;
     o->owner = next, o->epoch++, o->changed_at = now, o->cand = 0, o->ask_to = 0;
+    o->owner_hit_at = 0, o->move_at = now;   /* (the new owner has not hit it yet, nor moved it) */
     if (state) o->pose = *state, o->has_pose = 1;
     Conn *n = player(l, next);
     if (n && o->has_pose) {
@@ -475,16 +543,21 @@ static void change_owner(int l, Obj *o, uint8_t next, const NpObjPose *state, lo
         objs_send(n, NP_SERVER_ID, NP_EV_OBJ_STATE, o->scene, o->variant, e, 1);
     }
     announce(l, o);
+    Lobby *lb = &lobbies[l];
+    for (uint32_t j = 0; next && !o->has_root && j < lb->objs_n; j++) {
+        Obj *m = &lb->objs[j];
+        if (m != o && follows(m, o) && !m->removed && m->owner != next && (m->here & (1u << next))) change_owner(l, m, next, NULL, now);
+    }
 }
-static void ask(int l, Obj *o, uint8_t to, long long now) {   /* (its owner asked to hand it over, at its epoch) */
+static void ask(int l, Obj *o, uint8_t to, long long now) {   /* (its owner asked to hand it over, at its epoch; a boss in its finish not) */
     Conn *own = player(l, o->owner);
-    if (!own) return;
+    if (!own || keeps_finish(&lobbies[l], o, NULL, to)) return;
     o->ask_to = to, o->ask_at = now, o->ask_hits = 0, o->cand = 0;
     const NpObj e = obj_entry(o, to);
     objs_send(own, NP_SERVER_ID, NP_EV_OBJ_ASK, o->scene, o->variant, &e, 1);
 }
 /* (an ask answered, or 500 ms on: handed over with that state, or the last sample, less the hits since the ask; not when the one
-   asked for has it no more) */
+   asked for has it no more, nor a boss answered in its finish (row 215: its owner's game keeps it)) */
 static void finish_ask(int l, Obj *o, const NpObjPose *state, long long now) {
     const uint8_t to = o->ask_to;
     o->ask_to = 0;
@@ -497,9 +570,20 @@ static void finish_ask(int l, Obj *o, const NpObjPose *state, long long now) {
     NpObjPose p = state ? *state : o->pose;
     p.life = p.life > o->ask_hits ? p.life - o->ask_hits : 0;
     if (o->hit_at && now - o->hit_at <= 1000 && p.life > o->hit_base - o->hit_sum) p.life = o->hit_base > o->hit_sum ? o->hit_base - o->hit_sum : 0;
+    if (keeps_finish(&lobbies[l], o, &p, to)) {
+        o->pose = p, o->has_pose = 1;
+        return;
+    }
     change_owner(l, o, to, &p, now);
 }
+/* (forgotten; what followed it on its own again, still in the group's fight: Squadala's forget, session.cpp 3570-3584) */
 static void obj_forget(Lobby *lb, uint32_t i) {
+    for (uint32_t j = 0; j < lb->objs_n; j++)
+        if (j != i && follows(&lb->objs[j], &lb->objs[i])) {
+            Obj *m = &lb->objs[j];
+            m->has_root = 0;
+            if (m->fight_until < lb->objs[i].fight_until) m->fight_until = lb->objs[i].fight_until;
+        }
     lb->objs[i] = lb->objs[lb->objs_n - 1], marks[i] = marks[lb->objs_n - 1], lb->objs_n--;
 }
 /* (a player's game has it no more: its owner's goes to the best other, at once; nobody's: forgotten) */
@@ -514,8 +598,8 @@ static void drop_presence(int l, uint32_t i, uint8_t id, long long now) {
         return;
     }
     if (o->owner != id) return;
-    uint8_t next = best_other(l, o, now, 1);
-    if (!next) next = best_other(l, o, now, 0);
+    uint8_t next = best_other(l, o, now, 1, 0);
+    if (!next) next = best_other(l, o, now, 0, 0);
     change_owner(l, o, next, NULL, now);
 }
 /* (the dead of the scenes nobody in the lobby is in any more forgotten, as the game forgets them at the map's next load) */
@@ -547,6 +631,7 @@ static void on_obj_here(Conn *c, const NpObjs *h, const NpObj *e, long long now)
     c->variant = h->variant, c->status = h->status;
     c->paused_at = h->status & NP_PLAYER_PAUSED ? (c->paused_at ? c->paused_at : now) : 0;
     c->dead_at = h->status & NP_PLAYER_DEAD ? (c->dead_at ? c->dead_at : now) : 0;
+    c->event_at = h->status & NP_PLAYER_EVENT ? (c->event_at ? c->event_at : now) : 0;
     static NpObj tell[OBJS_MOST], fresh[OBJS_MOST], gone[OBJS_MOST];
     static uint8_t gone_by[OBJS_MOST];
     size_t nt = 0, nf = 0, ng = 0;
@@ -577,14 +662,16 @@ static void on_obj_here(Conn *c, const NpObjs *h, const NpObj *e, long long now)
             memset(o, 0, sizeof *o);
             o->key = e[k].key, o->kind = e[k].kind, o->maker = e[k].maker, o->scene = h->scene, o->variant = h->variant;
             o->owner = c->id, o->here = bit;
-            if (e[k].who & (NP_OBJ_IN_FIGHT | NP_OBJ_TARGETING)) o->fight_until = now + FIGHT_MS;
+            o->boss = (e[k].who & NP_OBJ_BOSS) != 0, o->first_at = o->move_at = now;
+            if (e[k].who & (NP_OBJ_IN_FIGHT | NP_OBJ_TARGETING)) mark_fight(lb, o, now);
             marks[i] = here_seq;
             if (nf < OBJS_MOST) fresh[nf++] = obj_entry(o, o->owner);
             continue;
         }
         Obj *o = &lb->objs[i];
         marks[i] = here_seq;
-        if (o->owner == c->id && (e[k].who & (NP_OBJ_IN_FIGHT | NP_OBJ_TARGETING)) && o->fight_until < now + FIGHT_MS) o->fight_until = now + FIGHT_MS;
+        if (e[k].who & NP_OBJ_BOSS) o->boss = 1;
+        if (o->owner == c->id && (e[k].who & (NP_OBJ_IN_FIGHT | NP_OBJ_TARGETING))) mark_fight(lb, o, now);
         if (!(o->here & bit) && nt < OBJS_MOST) tell[nt++] = obj_entry(o, o->owner);
         o->here |= bit;
     }
@@ -633,12 +720,15 @@ static void on_obj_pose(Conn *c, unsigned kind, const NpObjs *h, const uint8_t *
         if (i < 0) continue;
         Obj *o = &lb->objs[i];
         if (o->owner != c->id || e.epoch != o->epoch || o->removed) continue;
-        if ((o->has_pose && s.life != o->pose.life) || (s.state & NP_OBJ_STATE_FIGHT))
-            if (o->fight_until < now + FIGHT_MS) o->fight_until = now + FIGHT_MS;
+        if ((o->has_pose && s.life != o->pose.life) || (s.state & NP_OBJ_STATE_FIGHT)) mark_fight(lb, o, now);
         if (kind == NP_EV_OBJ_STATE) {   /* (the owner's answer to an ask) */
             if (o->ask_to) finish_ask(l, o, &s, now);
             continue;
         }
+        const size_t an = s.anim_n < sizeof s.anim ? s.anim_n : sizeof s.anim;
+        if (!o->has_pose || s.life != o->pose.life || s.anim_n != o->pose.anim_n || memcmp(s.anim, o->pose.anim, an)) o->move_at = now;
+        /* (the owner's own hit: its life fell with no DAMAGE just before (Squadala's session.cpp 2062-2067, issue 150)) */
+        if (o->has_pose && s.life < o->pose.life && (!o->hit_at || now - o->hit_at > 1000)) o->owner_hit_at = now;
         o->pose = s, o->has_pose = 1;
         memcpy(out + no * es, p + k * es, es), no++;
     }
@@ -707,7 +797,19 @@ static void on_obj_damage(Conn *c, const NpObjs *h, const uint8_t *p, long long 
         if (o->ask_to) o->ask_hits += hit.amount;
         if (!o->hit_at || now - o->hit_at > 1000) o->hit_base = o->has_pose ? o->pose.life : 0, o->hit_sum = 0;
         o->hit_sum += hit.amount, o->hit_at = now;
-        if (o->fight_until < now + FIGHT_MS) o->fight_until = now + FIGHT_MS;
+        mark_fight(lb, o, now);
+        Obj *r = obj_root(lb, o), *t = r ? r : o;
+        if (is_boss(o) || is_boss(t)) {
+            /* (a boss, its group's root for it: a hit that takes life stays with its owner, whose game has its effect (Squadala's
+               on_damage, session.cpp 2187-2210, issue 150); a stun asks it over to the stunner, but not within BOSS_STUN_MS of its
+               last change of owner, nor within BOSS_HIT_HOLD_MS of its owner's own hit, nor ever Twinrova's battle manager's
+               group; never by the hitter's distance below) */
+            if (!hit.amount && t->owner && t->owner != c->id && !t->manager && !t->ask_to && !busy(c) && fit(c, t, now, 1) &&
+                (!t->changed_at || now - t->changed_at >= BOSS_STUN_MS) && !(t->owner_hit_at && now - t->owner_hit_at < BOSS_HIT_HOLD_MS) &&
+                !(o->owner_hit_at && now - o->owner_hit_at < BOSS_HIT_HOLD_MS))
+                ask(l, t, c->id, now);
+            continue;
+        }
         /* (the hitter near: asked over to it; a stun at once, a hit 10 m nearer than its owner) */
         if (o->ask_to || !fit(c, o, now, 0) || (o->changed_at && now - o->changed_at < (hit.amount ? 5000 : 1000))) continue;
         float mine = obj_dist(c, o, now);
@@ -720,7 +822,44 @@ static void on_obj_damage(Conn *c, const NpObjs *h, const uint8_t *p, long long 
     }
 }
 
-/* (4 times a second: asks unanswered for 500 ms finished; unfit owners asked to hand over; the nearer player) */
+/* (a boss's parts and the roots they follow (GROUP): Squadala's on_object_group, session.cpp 2371-2426. A link is taken only when
+   the sender's game has both (its HERE listed them) and it makes no loop; to a root that follows another, that one's root; an
+   entry whose member is its root puts that member on its own again. What followed the member follows its new root, the root
+   takes the member's fight, and a member first listed PART_FRESH_MS ago or less has its root's owner at once (row 149: each game
+   made its own as its boss loaded, and the root's owner runs it from its first frame); else run_objects asks it over) */
+static void on_obj_group(Conn *c, const NpObjs *h, const uint8_t *p, long long now) {
+    const int l = c->lobby;
+    Lobby *lb = &lobbies[l];
+    if (!c->scene || h->scene != c->scene || h->variant != c->variant) return;
+    const uint32_t bit = 1u << c->id;
+    for (uint16_t k = 0; k < h->count; k++) {
+        NpObjGroup g;
+        memcpy(&g, p + k * sizeof g, sizeof g);
+        const int mi = obj_find(lb, h->scene, h->variant, &g.member), ri = obj_find(lb, h->scene, h->variant, &g.root);
+        if (mi < 0 || ri < 0 || !(lb->objs[mi].here & bit) || !(lb->objs[ri].here & bit)) continue;
+        Obj *m = &lb->objs[mi], *top = &lb->objs[ri];
+        if (mi != ri && obj_root(lb, top)) top = obj_root(lb, top);
+        if (mi != ri && top == m) continue;   /* (a loop) */
+        m->in_boss = (g.flags & NP_GROUP_BOSS) != 0;
+        if (top == m) {
+            obj_unlink(lb, m);
+            continue;
+        }
+        if (g.flags & NP_GROUP_MANAGER) top->manager = 1;
+        if (follows(m, top)) continue;
+        obj_unlink(lb, m);
+        for (uint32_t j = 0; j < lb->objs_n; j++)
+            if (follows(&lb->objs[j], m)) lb->objs[j].root_key = top->key, lb->objs[j].root_kind = top->kind, lb->objs[j].root_maker = top->maker;
+        m->has_root = 1, m->root_key = top->key, m->root_kind = top->kind, m->root_maker = top->maker;
+        if (top->fight_until < m->fight_until) top->fight_until = m->fight_until;
+        if (now - m->first_at <= PART_FRESH_MS && top->owner && m->owner && m->owner != top->owner && !m->ask_to && !m->removed &&
+            (m->here & (1u << top->owner)))
+            change_owner(l, m, top->owner, NULL, now);
+    }
+}
+
+/* (4 times a second: asks unanswered for 500 ms finished; a group's member to its root's owner; unfit owners asked to hand over;
+   a boss's owner in an event of its own; the nearer player) */
 static void run_objects(long long now) {
     for (int l = 0; l < max_lobbies; l++) {
         Lobby *lb = &lobbies[l];
@@ -732,11 +871,27 @@ static void run_objects(long long now) {
                 if (now - o->ask_at >= 500) finish_ask(l, o, NULL, now);
                 continue;
             }
-            const int fight = now < o->fight_until;
+            const Obj *r = obj_root(lb, o);
+            if (r && !r->removed && r->owner) {   /* (a group's member goes where its root is, fight or not: Squadala's session.cpp 3284-3292) */
+                if (r->owner != o->owner && !r->ask_to && (o->here & (1u << r->owner))) ask(l, o, r->owner, now);
+                continue;
+            }
+            const int boss = is_boss(o), fight = in_fight(lb, o, now);
             const Conn *own = player(l, o->owner);
-            if (!fit(own, o, now, fight)) {
-                const uint8_t to = best_other(l, o, now, 1);
+            if (!fit(own, o, now, fight || boss)) {   /* (a boss's owner as in a fight: dead at all, or paused 2 s) */
+                const uint8_t to = best_other(l, o, now, 1, 0);
                 if (to) ask(l, o, to, now);
+                continue;
+            }
+            if (boss) {
+                /* (its owner 3 s in an event of its own (a cutscene its game alone plays), the boss neither attacking nor in its
+                   finish and its pose unchanged as long: to a game in none (Squadala's owner_in_own_cutscene, session.cpp
+                   2587-2608, row 164); never the nearer player below) */
+                if (own->event_at && now - own->event_at >= BOSS_EVENT_MS && now - o->move_at >= BOSS_EVENT_MS &&
+                    !(o->has_pose && ((o->pose.state & NP_OBJ_STATE_ATTACKING) || dying(&o->pose)))) {
+                    const uint8_t to = best_other(l, o, now, 1, 1);
+                    if (to) ask(l, o, to, now);
+                }
                 continue;
             }
             if ((o->changed_at && now - o->changed_at < 5000) || fight) continue;
@@ -777,6 +932,7 @@ static void on_objs(Conn *c, unsigned kind, const uint8_t *p, size_t n) {   /* (
     } else if (kind == NP_EV_OBJ_SAMPLE || kind == NP_EV_OBJ_STATE) on_obj_pose(c, kind, &h, p + sizeof h, now);
     else if (kind == NP_EV_OBJ_REMOVE) on_obj_remove(c, &h, p + sizeof h, now);
     else if (kind == NP_EV_OBJ_DAMAGE) on_obj_damage(c, &h, p + sizeof h, now);
+    else if (kind == NP_EV_OBJ_GROUP) on_obj_group(c, &h, p + sizeof h, now);
 }
 
 static void save_dump(Conn *c, int l);

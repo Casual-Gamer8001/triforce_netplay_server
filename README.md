@@ -82,6 +82,7 @@ server running on port 27620:
 ./build/test-client smoke                     # every server behaviour, including a tampered frame
 ./build/test-client objs                      # the enemies' owners
 ./build/test-client seed                      # a randomizer lobby's seed: kept, told, fetched in parts, a second refused
+./build/test-client boss                      # the bosses' owners (NP_OBJ_BOSS, GROUP), about 40 s
 ./build/test-client peer LOBBY PASSWORD MAP 60    # a stand-in second player in MAP (the game logs its map's name)
 ```
 
