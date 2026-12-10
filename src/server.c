@@ -69,6 +69,7 @@ typedef struct {
     char pending_lobby[NP_NAME + 1];    /* (a JOIN of a lobby not there yet: CREATE_ASK sent, its proof kept) */
     uint8_t pending_proof[32];
     uint32_t scene, audience;           /* (its scene, 0 none; the audience it was last told) */
+    char map[NP_MAP_NAME + 1];          /* (its map's name, as its NP_SCENE said: NP_WHERE) */
     uint8_t appear[NP_APPEAR_MAX];      /* (its look as it last sent it: given to whoever joins) */
     int save;                           /* (0 not asked; 1 waiting for the seeder; 2 seeding; 3 in the save) */
     uint8_t variant, status;            /* (its map's variant of the scene's place and its NP_PLAYER_*, as its enemies' HERE says) */
@@ -1013,6 +1014,17 @@ static void enter(Conn *c, int l) {   /* (the proof good: in the lobby, its othe
         if (&conns[i] != c && conns[i].state == 3 && conns[i].lobby == l && conns[i].appear_n)
             send_frame(c, NP_APPEAR, &conns[i].id, 1, conns[i].appear, conns[i].appear_n);
     if (c->appear_n) to_lobby(l, c, NP_APPEAR, &c->id, 1, c->appear, c->appear_n);   /* (ours, sent before we were in) */
+    for (int i = 0; i < MAX_CONNS; i++)   /* (where everyone in the lobby is, and where we are) */
+        if (&conns[i] != c && conns[i].state == 3 && conns[i].lobby == l && conns[i].map[0]) {
+            uint8_t w[NP_MAP_NAME];
+            memset(w, 0, sizeof w), memcpy(w, conns[i].map, strlen(conns[i].map));
+            send_frame(c, NP_WHERE, &conns[i].id, 1, w, sizeof w);
+        }
+    if (c->map[0]) {
+        uint8_t w[NP_MAP_NAME];
+        memset(w, 0, sizeof w), memcpy(w, c->map, strlen(c->map));
+        to_lobby(l, c, NP_WHERE, &c->id, 1, w, sizeof w);
+    }
     c->audience = 0;
     audiences(l);
     say("%s joined lobby '%s' as player %d (%d in it)", c->name, lobbies[l].name, id, lobby_count(l));
@@ -1262,8 +1274,16 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
     }
     switch (type) {
     case NP_SCENE:
-        if (n != 4) send_error(c, NP_ERR_BAD, "a scene of a wrong size");
+        if (n != 4 && n != 4 + NP_MAP_NAME) send_error(c, NP_ERR_BAD, "a scene of a wrong size");
         else {
+            char map[NP_MAP_NAME + 1] = "";
+            if (n == 4 + NP_MAP_NAME && !take_text(p + 4, NP_MAP_NAME, map, 1)) map[0] = 0;
+            if (strcmp(map, c->map)) {   /* (where it is, to the lobby: NP_WHERE) */
+                uint8_t w[NP_MAP_NAME];
+                memset(w, 0, sizeof w), memcpy(w, map, strlen(map));
+                snprintf(c->map, sizeof c->map, "%s", map);
+                to_lobby(c->lobby, c, NP_WHERE, &c->id, 1, w, sizeof w);
+            }
             const uint32_t was = c->scene;
             if (was != (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24)) objs_left(c, now_ms());   /* (its enemies left with it) */
             c->scene = (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24), audiences(c->lobby);
