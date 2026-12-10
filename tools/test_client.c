@@ -24,9 +24,11 @@
                                                      none, then stays (who comes and goes printed)
      test-client seed-get LOBBY PASSWORD OUT [host] [port]   a stand-in player who fetches a randomizer lobby's seed into OUT
      test-client peer LOBBY PASSWORD MAP [seconds] [host] [port]   a stand-in player in MAP (the game's map name, as its log
-                                                     says): joins, sends a still pose at the tick while anyone shares the map,
+                                                     says: GoronCity_Adult; its place's scene and the name sent, NP_WHERE):
+                                                     joins, sends a still pose at the tick while anyone shares the map,
                                                      and says what it hears (who joins, its audience, how many poses, where).
                                                      TEST_CLIENT_HERO=<id>: it plays that character (NP_APPEAR_LOOK)
+                                                     TEST_CLIENT_POS="x y z": where it stands (else the map's 0 0 0)
                                                      TEST_CLIENT_FOLLOW=1: its pose is the last one it heard, 1.5 m aside, and
                                                      the animations it hears are sent back as its own (a puppet that follows
                                                      and moves as the game's own Link), wearing what it hears they wear. Their
@@ -228,6 +230,15 @@ static void scene(Client *c, const char *map) {
     const uint8_t p[4] = {(uint8_t)id, (uint8_t)(id >> 8), (uint8_t)(id >> 16), (uint8_t)(id >> 24)};
     send_frame(c, NP_SCENE, p, 4);
 }
+/* (peer's: the scene of map's place, as the game's, and the map's name after it, as protocol 10's: NP_WHERE names it) */
+static void scene_map(Client *c, const char *map) {
+    char place[96];
+    np_place(map, place, sizeof place);
+    const uint32_t id = np_scene_id(place);
+    uint8_t p[5 + NP_MAP_NAME] = {(uint8_t)id, (uint8_t)(id >> 8), (uint8_t)(id >> 16), (uint8_t)(id >> 24)};
+    memcpy(p + 4, map, strlen(map) < NP_MAP_NAME ? strlen(map) : NP_MAP_NAME);
+    send_frame(c, NP_SCENE, p, sizeof p);
+}
 static uint32_t audience(Client *c) {   /* (the next frame must be NP_AUDIENCE) */
     uint8_t t, *pl;
     size_t n;
@@ -425,7 +436,7 @@ static int peer(const char *lobby, const char *password, const char *map, int se
     }
     printf("joined '%s' as player %d with %d others, in %s\n", lobby, c.id, frame_buf[NP_NAME + 1], map);
     fflush(stdout);
-    scene(&c, map);
+    scene_map(&c, map);
     uint32_t heard_by = 0;
     long long next = now_ms(), report = now_ms() + 10000, end = now_ms() + seconds * 1000LL;
     unsigned poses = 0;
@@ -434,6 +445,7 @@ static int peer(const char *lobby, const char *password, const char *map, int se
     NpMotion me;
     memset(&me, 0, sizeof me);
     me.rot[3] = 1;
+    if (getenv("TEST_CLIENT_POS")) sscanf(getenv("TEST_CLIENT_POS"), "%f %f %f", &me.pos[0], &me.pos[1], &me.pos[2]);   /* ("x y z") */
     const int follow = getenv("TEST_CLIENT_FOLLOW") && atoi(getenv("TEST_CLIENT_FOLLOW")) == 1;
     /* (stdin, a line each: "off KIND", "on KIND NAME", "age 0|1" wear our own look from then; "copy" theirs again) */
     NpAppear look = {1, 0, 0, 1};

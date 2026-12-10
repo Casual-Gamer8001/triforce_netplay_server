@@ -70,6 +70,7 @@ typedef struct {
     uint8_t pending_proof[32];
     uint32_t scene, audience;           /* (its scene, 0 none; the audience it was last told) */
     char map[NP_MAP_NAME + 1];          /* (its map's name, as its NP_SCENE said: NP_WHERE) */
+    uint8_t where_flags;                /* (and its NP_WHERE_*) */
     uint8_t appear[NP_APPEAR_MAX];      /* (its look as it last sent it: given to whoever joins) */
     int save;                           /* (0 not asked; 1 waiting for the seeder; 2 seeding; 3 in the save) */
     uint8_t variant, status;            /* (its map's variant of the scene's place and its NP_PLAYER_*, as its enemies' HERE says) */
@@ -84,6 +85,11 @@ typedef struct {
     long long since_ms, rate_ms;
     int closing;                        /* close once the output is sent */
 } Conn;
+
+/* NP_WHERE's body: a player's map (NUL-padded) and its NP_WHERE_* */
+static void where_of(const Conn *c, uint8_t w[NP_MAP_NAME + 1]) {
+    memset(w, 0, NP_MAP_NAME + 1), memcpy(w, c->map, strlen(c->map)), w[NP_MAP_NAME] = c->where_flags;
+}
 
 /* a lobby's save items of one kind: their names (a flag's hash, a key, a quest's or a value's hash) with a value each (a
    step, a count, a value), open addressing, 0 never kept */
@@ -1016,13 +1022,13 @@ static void enter(Conn *c, int l) {   /* (the proof good: in the lobby, its othe
     if (c->appear_n) to_lobby(l, c, NP_APPEAR, &c->id, 1, c->appear, c->appear_n);   /* (ours, sent before we were in) */
     for (int i = 0; i < MAX_CONNS; i++)   /* (where everyone in the lobby is, and where we are) */
         if (&conns[i] != c && conns[i].state == 3 && conns[i].lobby == l && conns[i].map[0]) {
-            uint8_t w[NP_MAP_NAME];
-            memset(w, 0, sizeof w), memcpy(w, conns[i].map, strlen(conns[i].map));
+            uint8_t w[NP_MAP_NAME + 1];
+            where_of(&conns[i], w);
             send_frame(c, NP_WHERE, &conns[i].id, 1, w, sizeof w);
         }
     if (c->map[0]) {
-        uint8_t w[NP_MAP_NAME];
-        memset(w, 0, sizeof w), memcpy(w, c->map, strlen(c->map));
+        uint8_t w[NP_MAP_NAME + 1];
+        where_of(c, w);
         to_lobby(l, c, NP_WHERE, &c->id, 1, w, sizeof w);
     }
     c->audience = 0;
@@ -1274,14 +1280,15 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
     }
     switch (type) {
     case NP_SCENE:
-        if (n != 4 && n != 4 + NP_MAP_NAME) send_error(c, NP_ERR_BAD, "a scene of a wrong size");
+        if (n != 4 && n != 4 + NP_MAP_NAME && n != 5 + NP_MAP_NAME) send_error(c, NP_ERR_BAD, "a scene of a wrong size");
         else {
             char map[NP_MAP_NAME + 1] = "";
-            if (n == 4 + NP_MAP_NAME && !take_text(p + 4, NP_MAP_NAME, map, 1)) map[0] = 0;
-            if (strcmp(map, c->map)) {   /* (where it is, to the lobby: NP_WHERE) */
-                uint8_t w[NP_MAP_NAME];
-                memset(w, 0, sizeof w), memcpy(w, map, strlen(map));
-                snprintf(c->map, sizeof c->map, "%s", map);
+            if (n >= 4 + NP_MAP_NAME && !take_text(p + 4, NP_MAP_NAME, map, 1)) map[0] = 0;
+            const uint8_t flags = n == 5 + NP_MAP_NAME ? p[4 + NP_MAP_NAME] & NP_WHERE_EVENT : 0;
+            if (strcmp(map, c->map) || flags != c->where_flags) {   /* (where it is, to the lobby: NP_WHERE) */
+                snprintf(c->map, sizeof c->map, "%s", map), c->where_flags = flags;
+                uint8_t w[NP_MAP_NAME + 1];
+                where_of(c, w);
                 to_lobby(c->lobby, c, NP_WHERE, &c->id, 1, w, sizeof w);
             }
             const uint32_t was = c->scene;

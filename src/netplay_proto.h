@@ -28,6 +28,7 @@
 #define NP_SAVE_MAX 65536    /* (the items of each kind a lobby keeps at most) */
 #define NP_TICK_HZ 20
 #define NP_MAP_NAME 48   /* (a map's name in NP_SCENE and NP_WHERE: the game's longest is 33) */
+enum { NP_WHERE_EVENT = 1 };   /* (NP_SCENE's and NP_WHERE's flags: an event plays, a cutscene) */
 
 enum {
     NP_HELLO = 1,     /* c->s: name[NP_NAME] */
@@ -45,7 +46,8 @@ enum {
     NP_CREATE = 13,   /* c->s: lobby[NP_NAME], verifier[32] (the JOIN's proof is checked against it), NpRules (the lobby's, its
                          maker's choice, for its whole life) */
     NP_SCENE = 14,    /* c->s: u32 scene (np_scene_id of the map's place, np_place: a place's maps for either age share it;
-                         0 none: the title, a load), then the map's name (NP_MAP_NAME bytes, NUL-padded), when either changes */
+                         0 none: the title, a load), then the map's name (NP_MAP_NAME bytes, NUL-padded) and u8 NP_WHERE_*, when
+                         any of them changes (a build of the first protocol 10 sent the name alone; 10's first, the scene alone) */
     NP_AUDIENCE = 15, /* s->c: u32 bits of the player ids in your scene (bit 1 << id), when it changes. None: send no poses */
     NP_MOTION = 16,   /* c->s: NpMotion, then the skeleton's whole pose (the game's host/netplay_skel.c, its first byte 0x82)
                          or, without it, what changed in the animation (the game's netplay_anim.h), nothing when nothing did;
@@ -65,8 +67,9 @@ enum {
     NP_SAVE_STATE = 23,   /* s->c: u8 NP_SAVE_SEED (send your whole save, then NP_SAVE_SEEDED) or NP_SAVE_ALL (the lobby's whole
                          save is sent: make yours the same, the progress past the lobby's taken back too, then send changes) */
     NP_SAVE_SEEDED = 24,  /* c->s: no payload: the seeder's whole save is sent */
-    NP_WHERE = 26,    /* s->c: u8 id, map[NP_MAP_NAME]: a player's map, as their NP_SCENE named it ("" the title or a load), to
-                         the lobby when it changes and to whoever joins: the NetPlay tab's status names where each player is */
+    NP_WHERE = 26,    /* s->c: u8 id, map[NP_MAP_NAME], u8 NP_WHERE_*: a player's map, as their NP_SCENE named it ("" the title or
+                         a load), to the lobby when it changes and to whoever joins: the NetPlay tab's status names where each player
+                         is, and its Teleport to goes there (not while they are in an event) */
     NP_SEED = 25,     /* either way: a randomizer lobby's seed, the file OOTRR made (seed.ootrr: where the items are), so every
                          game in it plays the same one (host/netplay_rando.c): NpSeedHead (its op: NP_SEED_*), then a PUT's or a
                          PART's bytes. The lobby's seed is its first seed's, as its save is its first save's: the first player in
