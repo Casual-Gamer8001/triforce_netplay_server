@@ -178,7 +178,10 @@ typedef struct {
 _Static_assert(sizeof(NpObjs) == 12, "NpObjs is sent as it is: no padding");
 enum { NP_PLAYER_PAUSED = 1, NP_PLAYER_DEAD = 2, NP_PLAYER_EVENT = 4 };
 /* an enemy, the same in every game of that map: placed (kind 0: key its placement's hash, the map's Banc instance) or made in a
-   game (kind 1: maker its player, key that game's count: to come) */
+   game (kind 1: maker its player): a player's own set of a dungeon's enemies (key its placement's, as kind 0's), listed by its
+   maker's HERE alone; the maker owns it for good (never asked over), the others in its map are told it (OWNER) and show a copy
+   of their own; gone for everyone (REMOVE gone, from the server) once its maker lists it no more or leaves the map. A server
+   before skips made ones: each game keeps its set to itself */
 typedef struct {
     uint64_t key;
     uint8_t kind;

@@ -170,6 +170,7 @@ typedef struct {
     uint64_t root_key;
     long long first_at, move_at;        /* (when it was first listed; its pose's last change of animation or life) */
     long long owner_hit_at;             /* (its owner's own last hit: its life fell with no DAMAGE just before) */
+    uint32_t told;                      /* (a made one's: the players in its map told its owner, bit 1 << id) */
 } Obj;
 /* a lobby map's enemy killed, kept while anyone is in its scene: given to whoever lists it and did not see it die; one who saw it
    die and dropped it, listing it again, has it back (it came back) */
@@ -593,10 +594,27 @@ static void obj_forget(Lobby *lb, uint32_t i) {
         }
     lb->objs[i] = lb->objs[lb->objs_n - 1], marks[i] = marks[lb->objs_n - 1], lb->objs_n--;
 }
-/* (a player's game has it no more: its owner's goes to the best other, at once; nobody's: forgotten) */
+/* (a player's game has it no more: its owner's goes to the best other, at once; nobody's: forgotten. A made one (kind 1, a
+   player's own set) leaves with its maker: gone for everyone in its map, forgotten) */
 static void drop_presence(int l, uint32_t i, uint8_t id, long long now) {
     Lobby *lb = &lobbies[l];
     Obj *o = &lb->objs[i];
+    if (o->kind == 1) {
+        if (id != o->maker) return;
+        if (!o->removed) {
+            uint8_t r[sizeof(NpObj) + sizeof(NpObjWhere)];
+            NpObj e = obj_entry(o, NP_REMOVE_GONE);
+            NpObjWhere w;
+            memset(&w, 0, sizeof w);
+            if (o->has_pose) memcpy(w.at, o->pose.pos, sizeof w.at);
+            memcpy(r, &e, sizeof e), memcpy(r + sizeof e, &w, sizeof w);
+            for (int j = 0; j < MAX_CONNS; j++)
+                if (conns[j].id != id && in_map(&conns[j], l, o->scene, o->variant))
+                    objs_send(&conns[j], NP_SERVER_ID, NP_EV_OBJ_REMOVE, o->scene, o->variant, r, 1);
+        }
+        obj_forget(lb, i);
+        return;
+    }
     o->here &= ~(1u << id);
     if (o->cand == id) o->cand = 0;
     if (o->ask_to == id) o->ask_to = 0;
@@ -620,13 +638,15 @@ static void dead_forget(int l) {
     }
     lb->dead_n = w;
 }
-/* (a player out of its map: a load, another scene, gone: what it had, it has no more) */
+/* (a player out of its map: a load, another scene, gone: what it had, it has no more; the made ones it was told, untold) */
 static void objs_left(Conn *c, long long now) {
     if (c->state != 3) return;
     Lobby *lb = &lobbies[c->lobby];
     const uint32_t bit = 1u << c->id;
-    for (uint32_t i = lb->objs_n; i-- > 0;)
+    for (uint32_t i = lb->objs_n; i-- > 0;) {
+        lb->objs[i].told &= ~bit;
         if (lb->objs[i].here & bit) drop_presence(c->lobby, i, c->id, now);
+    }
     for (uint32_t i = 0; i < lb->dead_n; i++) lb->dead[i].listing &= ~bit;
 }
 
@@ -642,9 +662,12 @@ static void on_obj_here(Conn *c, const NpObjs *h, const NpObj *e, long long now)
     static NpObj tell[OBJS_MOST], fresh[OBJS_MOST], gone[OBJS_MOST];
     static uint8_t gone_by[OBJS_MOST];
     size_t nt = 0, nf = 0, ng = 0;
+    uint32_t audience = bit;   /* (everyone in its map: told the new ones) */
+    for (int j = 0; j < MAX_CONNS; j++)
+        if (in_map(&conns[j], l, h->scene, h->variant)) audience |= 1u << conns[j].id;
     here_seq++;
     for (uint16_t k = 0; k < h->count; k++) {
-        if (e[k].kind != 0) continue;   /* (made ones: to come) */
+        if (e[k].kind > 1 || (e[k].kind == 1 && e[k].maker != c->id)) continue;   /* (a made one is its maker's to list alone) */
         Dead *d = dead_find(lb, h->scene, h->variant, &e[k]);
         if (d) {
             if (!(d->witness & bit)) {   /* (killed before it came: dead for it too) */
@@ -669,6 +692,7 @@ static void on_obj_here(Conn *c, const NpObjs *h, const NpObj *e, long long now)
             memset(o, 0, sizeof *o);
             o->key = e[k].key, o->kind = e[k].kind, o->maker = e[k].maker, o->scene = h->scene, o->variant = h->variant;
             o->owner = c->id, o->here = bit;
+            if (o->kind == 1) o->told = audience;
             o->boss = (e[k].who & NP_OBJ_BOSS) != 0, o->first_at = o->move_at = now;
             if (e[k].who & (NP_OBJ_IN_FIGHT | NP_OBJ_TARGETING)) mark_fight(lb, o, now);
             marks[i] = here_seq;
@@ -684,6 +708,12 @@ static void on_obj_here(Conn *c, const NpObjs *h, const NpObj *e, long long now)
     }
     for (uint32_t i = lb->objs_n; i-- > 0;)   /* (what it had and has no more) */
         if ((lb->objs[i].here & bit) && marks[i] != here_seq) drop_presence(l, i, c->id, now);
+    for (uint32_t i = 0; i < lb->objs_n; i++) {   /* (the others' made ones in its map it was not told of: their makers own them) */
+        Obj *o = &lb->objs[i];
+        if (o->kind != 1 || o->removed || o->maker == c->id || (o->told & bit) || o->scene != h->scene || o->variant != h->variant) continue;
+        o->told |= bit;
+        if (nt < OBJS_MOST) tell[nt++] = obj_entry(o, o->owner);
+    }
     for (uint32_t i = 0; i < lb->dead_n; i++) {   /* (the dead it lists no more) */
         Dead *d = &lb->dead[i];
         int listed = 0;
@@ -805,6 +835,7 @@ static void on_obj_damage(Conn *c, const NpObjs *h, const uint8_t *p, long long 
         if (!o->hit_at || now - o->hit_at > 1000) o->hit_base = o->has_pose ? o->pose.life : 0, o->hit_sum = 0;
         o->hit_sum += hit.amount, o->hit_at = now;
         mark_fight(lb, o, now);
+        if (o->kind == 1) continue;   /* (a made one is its maker's for good: never asked over) */
         Obj *r = obj_root(lb, o), *t = r ? r : o;
         if (is_boss(o) || is_boss(t)) {
             /* (a boss, its group's root for it: a hit that takes life stays with its owner, whose game has its effect (Squadala's
@@ -844,6 +875,7 @@ static void on_obj_group(Conn *c, const NpObjs *h, const uint8_t *p, long long n
         memcpy(&g, p + k * sizeof g, sizeof g);
         const int mi = obj_find(lb, h->scene, h->variant, &g.member), ri = obj_find(lb, h->scene, h->variant, &g.root);
         if (mi < 0 || ri < 0 || !(lb->objs[mi].here & bit) || !(lb->objs[ri].here & bit)) continue;
+        if (lb->objs[mi].kind == 1 || lb->objs[ri].kind == 1) continue;   /* (a made one is in no group: its maker's for good) */
         Obj *m = &lb->objs[mi], *top = &lb->objs[ri];
         if (mi != ri && obj_root(lb, top)) top = obj_root(lb, top);
         if (mi != ri && top == m) continue;   /* (a loop) */
@@ -873,7 +905,7 @@ static void run_objects(long long now) {
         if (!lb->used) continue;
         for (uint32_t i = 0; i < lb->objs_n; i++) {
             Obj *o = &lb->objs[i];
-            if (o->removed || !o->owner) continue;
+            if (o->removed || !o->owner || o->kind == 1) continue;   /* (a made one is its maker's for good) */
             if (o->ask_to) {
                 if (now - o->ask_at >= 500) finish_ask(l, o, NULL, now);
                 continue;

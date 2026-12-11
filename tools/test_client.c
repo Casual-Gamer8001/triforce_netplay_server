@@ -717,6 +717,83 @@ static int objs_check(void) {
     return 0;
 }
 
+/* (a player's own set of a dungeon's enemies: made ones, kind 1, its maker's id) */
+static NpObj made_of(uint64_t key, uint8_t maker, uint16_t epoch, uint8_t who) {
+    NpObj e = obj_of(key, epoch, who);
+    e.kind = 1, e.maker = maker;
+    return e;
+}
+static int made_check(void) {
+    Client a, b, l;
+    uint8_t from, buf[sizeof(NpObj) + sizeof(NpObjHit)];
+    size_t n;
+    int count;
+    NpObj e, list[2];
+    NpObjPose s;
+    const uint64_t e1 = 0x4444444444444444ULL, e2 = 0x5555555555555555ULL;
+    connect_to(&a), hello(&a, "Amber");
+    CHECK(join(&a, "made", "a long secret", &n) == NP_JOINED, "Amber makes the lobby");
+    connect_to(&b), hello(&b, "Tyler");
+    CHECK(join(&b, "made", "a long secret", &n) == NP_JOINED, "Tyler joins it");
+    scene(&a, "HyruleField"), scene(&b, "HyruleField");
+    objs_send(&b, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, NULL, 0);
+    list[0] = made_of(e1, a.id, 0, NP_OBJ_AWAKE), list[1] = made_of(e2, a.id, 0, NP_OBJ_AWAKE);
+    objs_send(&a, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list, 2);
+    CHECK(obj_heard(&a, 3000, NP_EV_OBJ_OWNER, &from, &e, NULL, &count) && count == 2 && e.kind == 1 && e.maker == a.id && e.who == a.id,
+          "a set's enemies are their maker's");
+    CHECK(obj_heard(&b, 3000, NP_EV_OBJ_OWNER, &from, &e, NULL, &count) && count == 2 && e.kind == 1 && e.maker == a.id && e.who == a.id,
+          "the others in the map are told them (they show copies)");
+    list[0] = made_of(e1, a.id, 0, NP_OBJ_AWAKE), list[1] = made_of(e1, b.id, 0, NP_OBJ_AWAKE);
+    objs_send(&b, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list, 2);   /* (another's listed: not its; its own: its) */
+    CHECK(obj_heard(&b, 3000, NP_EV_OBJ_OWNER, &from, &e, NULL, &count) && count == 1 && e.maker == b.id && e.who == b.id,
+          "a game lists its own set alone: another's in its list is not taken");
+    obj_posed(buf, e1, 0, 0, 10);
+    {
+        NpObj id = made_of(e1, a.id, 0, 0);
+        memcpy(buf, &id, sizeof id);
+        objs_send(&a, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 1);
+    }
+    CHECK(obj_heard(&b, 3000, NP_EV_OBJ_SAMPLE, &from, &e, &s, &count) && from == a.id && e.key == e1 && e.maker == a.id && s.life == 10,
+          "its maker's samples relayed");
+    for (int k = 0; k < 6; k++) {   /* (Tyler hitting it from 5 m, Amber 100 m off: hits to the maker, never asked over) */
+        NpObjHit hit;
+        memset(&hit, 0, sizeof hit);
+        hit.amount = 1;
+        at_place(&a, 100), at_place(&b, 5);
+        e = made_of(e1, a.id, 0, 1), memcpy(buf, &e, sizeof e), memcpy(buf + sizeof e, &hit, sizeof hit);
+        objs_send(&b, NP_EV_OBJ_DAMAGE, NP_VARIANT_CHILD, 0, buf, 1);
+        NpObj got;
+        CHECK(obj_heard(&a, 3000, NP_EV_OBJ_DAMAGE, &from, &got, NULL, &count) && from == b.id && got.key == e1 && got.maker == a.id,
+              "a hit on a copy of a set's enemy goes to its maker");
+    }
+    CHECK(!obj_heard_of(&a, 800, NP_EV_OBJ_ASK, e1, &from, &e, NULL), "a set's enemy is never asked over, the hitter nearer or not");
+    connect_to(&l), hello(&l, "Late");
+    CHECK(join(&l, "made", "a long secret", &n) == NP_JOINED, "a late player joins");
+    scene(&l, "HyruleField");
+    objs_send(&l, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, NULL, 0);
+    {
+        int heard = 0;
+        for (int k = 0; k < 4 && obj_heard(&l, 1500, NP_EV_OBJ_OWNER, &from, &e, NULL, &count); k++) heard += count;
+        CHECK(heard == 3, "a late player is told the sets of everyone in the map (Amber's two, Tyler's one)");
+    }
+    objs_send(&l, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, NULL, 0);
+    CHECK(!obj_heard(&l, 800, NP_EV_OBJ_OWNER, &from, &e, NULL, &count), "and not told again");
+    scene(&a, "Graveyard");   /* (its maker leaves the map: its set leaves with it) */
+    {
+        int gone_b = 0, gone_l = 0;
+        NpObj g;
+        for (int k = 0; k < 4 && obj_heard(&b, 1500, NP_EV_OBJ_REMOVE, &from, &g, NULL, &count); k++)
+            gone_b += from == NP_SERVER_ID && g.maker == a.id && g.who == NP_REMOVE_GONE;
+        for (int k = 0; k < 4 && obj_heard(&l, 1500, NP_EV_OBJ_REMOVE, &from, &g, NULL, &count); k++)
+            gone_l += from == NP_SERVER_ID && g.maker == a.id && g.who == NP_REMOVE_GONE;
+        CHECK(gone_b == 2 && gone_l == 2, "its maker gone from the map, its set is gone for everyone");
+    }
+    CHECK(!obj_heard(&b, 800, NP_EV_OBJ_STATE, &from, &e, &s, &count), "and not handed over to anyone");
+    printf("ok: a player's set owned by its maker for good, told to everyone in its map and a late player once, its samples relayed, "
+           "hits to its maker with no hand-over, another's not listed for it, gone for everyone when its maker leaves\n");
+    return 0;
+}
+
 /* ---- a randomizer lobby's seed (NP_SEED) ---- */
 static void seed_part(Client *c, uint8_t op, const uint8_t *file, uint32_t size, const uint8_t hash[32], const char *name, uint32_t at, uint32_t n) {
     uint8_t buf[sizeof(NpSeedHead) + NP_SEED_PART_MOST];
@@ -1240,6 +1317,11 @@ int main(int argc, char **argv) {
         if (argc > 3) port = argv[3];
         return objs_check();
     }
+    if (argc >= 2 && !strcmp(argv[1], "made")) {
+        if (argc > 2) host = argv[2];
+        if (argc > 3) port = argv[3];
+        return made_check();
+    }
     if (argc >= 2 && !strcmp(argv[1], "boss")) {
         if (argc > 2) host = argv[2];
         if (argc > 3) port = argv[3];
@@ -1261,7 +1343,7 @@ int main(int argc, char **argv) {
             }
         return save_mode(argv[2], argv[3], nb, argv + 4);
     }
-    fprintf(stderr, "usage: %s smoke [host] [port] | objs [host] [port] | boss [host] [port] | seed [host] [port] | seed-put LOBBY PASSWORD FILE [seconds] [host] [port] | "
+    fprintf(stderr, "usage: %s smoke [host] [port] | objs [host] [port] | made [host] [port] | boss [host] [port] | seed [host] [port] | seed-put LOBBY PASSWORD FILE [seconds] [host] [port] | "
                     "seed-get LOBBY PASSWORD OUT [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port] | save LOBBY PASSWORD "
                     "[f:HASH|k:KEY|d:HASH|s:HASH:STEP|a:HASH:CHANGE|v:HASH:VALUE...] [-- host port]\n", argv[0]);
     return 2;
