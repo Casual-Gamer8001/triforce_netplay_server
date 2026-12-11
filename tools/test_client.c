@@ -6,16 +6,17 @@
                                                      alone, hits to the owner, its owner leaving hands it over, the dead given to
                                                      a late player, a nearer player asked for, a paused owner's ask answered by
                                                      its last sample
-     test-client boss [host] [port]                  the bosses' owners (NP_OBJ_BOSS, GROUP; about 40 s): a link taken only from
+     test-client boss [host] [port]                  the bosses' owners (NP_OBJ_BOSS, GROUP; about 50 s): a link taken only from
                                                      a game that has both (a chain cut short), a fresh part at once to its root's
                                                      owner, a part asked over to it, the group moved whole (a part the new
                                                      owner's game has not left), no nearer player, a hit that takes life kept, a
                                                      stun's hand-over (not by a paused player, nor within 6 s of the owner's own
                                                      hit on the boss or that part, nor 8 s of the last change; never Twinrova's
                                                      battle manager's group), a paused owner 2 s, a dead one at once, the finish
-                                                     kept, an owner's own event (not while the boss attacks or its pose changes),
-                                                     the 60 s fight a part's hit marks for its group, a root linked under another
-                                                     taking its parts along
+                                                     kept, an owner's own event (not while the boss attacks, its pose changes or
+                                                     it plays a cut or wait of its own: Gohma's intro and ceiling), the 60 s
+                                                     fight a part's hit marks for its group, a root linked under another taking
+                                                     its parts along
      test-client seed [host] [port]                  a randomizer lobby's seed: none at first, the first whole one kept (its hash
                                                      checked) and told to all, a second refused, a late joiner fetching it a part
                                                      at a time; a vanilla lobby has none
@@ -1201,12 +1202,25 @@ static int boss_check(void) {
     boss_group(&b, r, z, NP_GROUP_BOSS);
     CHECK(obj_heard_entry(&b, 1500, NP_EV_OBJ_ASK, r, a.id, 4, NULL) && obj_heard_entry(&b, 150, NP_EV_OBJ_ASK, p1, a.id, 5, NULL) &&
           obj_heard_entry(&b, 150, NP_EV_OBJ_ASK, p2, a.id, 5, NULL), "a root linked to another: its parts follow that one, at once");
+
+    /* (Z, Amber's since the event rule above: her event 3 s on that plays the boss's own cut (Gohma's intro), then its wait for
+       its fight (her ceiling), keeps it; a move of its own unchanged as long gives it to a game in none) */
+    boss_here(&b, all, flags, 5, 0), boss_here(&a, all, flags, 6, NP_PLAYER_EVENT);
+    boss_sample(&a, z, 3, 50, 60, 0, "C01-Enemy_DungeonBoss_Gohma-A-0");
+    k = asks_heard(&a, 3800, NULL, 0, NULL, 0, keys, to, 64);
+    CHECK(!asked(keys, to, k, z, -1), "its owner 3 s in an event that plays the boss's own cut (its intro): kept");
+    boss_sample(&a, z, 3, 50, 60, 0, "Pre_Battle_Ceiling_Turn");
+    k = asks_heard(&a, 3800, NULL, 0, NULL, 0, keys, to, 64);
+    CHECK(!asked(keys, to, k, z, -1), "nor one that waits for its fight");
+    boss_sample(&a, z, 3, 50, 60, 0, "CeilingMove");
+    k = asks_heard(&a, 4500, NULL, 0, NULL, 0, keys, to, 64);
+    CHECK(asked(keys, to, k, z, b.id), "a move of its own unchanged 3 s in its owner's event: asked over to a game in none");
     printf("ok: a boss's links taken only from a game that has both (a chain cut short), a fresh part at once to its root's owner, a "
            "part asked over to it, the group moved whole at once (not a part the new owner's game has not), no nearer player for a "
            "boss, a hit that takes life kept, a stun's hand-over but not by a paused player, nor within 6 s of its owner's own hit "
            "on the boss or that part, nor 8 s of its last change, none for Twinrova's battle manager's group, a paused owner 2 s, a "
-           "dead one at once, its finish kept, an owner's own event (not while the boss attacks or its pose changes), the 60 s "
-           "fight a part's hit marks for its group, a root linked under another with its parts\n");
+           "dead one at once, its finish kept, an owner's own event (not while the boss attacks, its pose changes or it plays a cut "
+           "or wait of its own), the 60 s fight a part's hit marks for its group, a root linked under another with its parts\n");
     return 0;
 }
 

@@ -405,8 +405,8 @@ static void on_seed(Conn *c, const uint8_t *p, size_t n) {
    its root's. A hit that takes life never moves a boss; a stun asks it over to the stunner, but not within 8 s of its last
    change of owner, nor within 6 s of its owner's own hit, nor ever Twinrova's battle manager's group. A boss leaves a dead
    owner at once, a paused one after 2 s, and an owner 3 s in an event of its own for a game in none (the boss neither
-   attacking nor in its finish, its pose unchanged as long); no nearer player takes it. No rule asks a boss over in its finish
-   (its root's life 0), but a part to its root's owner */
+   attacking nor in its finish nor in a cut or wait of its own, its pose unchanged as long); no nearer player takes it. No rule
+   asks a boss over in its finish (its root's life 0), but a part to its root's owner */
 #define BOSS_FIGHT_MS 60000
 #define BOSS_STUN_MS 8000       /* (no stun moves it within this of its last change of owner) */
 #define BOSS_HIT_HOLD_MS 6000   /* (nor within this of its owner's own hit) */
@@ -491,6 +491,20 @@ static void obj_unlink(Lobby *lb, Obj *o) {
     o->has_root = 0;
 }
 static int dying(const NpObjPose *p) { return p->life == 0 || (p->life < 0 && p->most > 0); }   /* (a lifeless one's: -1, most 0) */
+/* (a boss's animation (slot 0) that an event plays on it or that waits for its fight, so its owner's event is the boss's own:
+   a cut's "C01-Enemy_DungeonBoss_Gohma-A-0" or "C03_00-...", an AS file's "AS-...", any demo's "Dm_...", Gohma's "Sleep" and
+   "Pre_Battle_..." on the ceiling; its own moves ("CeilingMove", "Climb_All") have a letter after the C. 12-11 lab: Gohma's
+   intro in her owner's game ran over 3 s, the event rule handed her to a game whose Gohma still slept, and no fight began) */
+static int own_cut(const NpObjPose *p) {
+    char a[sizeof p->anim + 1];
+    const size_t n = p->anim_n < sizeof p->anim ? p->anim_n : sizeof p->anim;
+    memcpy(a, p->anim, n), a[n] = 0;
+    if (!strncmp(a, "AS-", 3) || strstr(a, "Dm_") || !strcmp(a, "Sleep") || !strncmp(a, "Pre_Battle_", 11)) return 1;
+    if (a[0] != 'C' || a[1] < '0' || a[1] > '9') return 0;
+    size_t k = 1;
+    while (a[k] >= '0' && a[k] <= '9') k++;
+    return a[k] == '-' || a[k] == '_';
+}
 /* (row 215: a boss whose group's root is in its finish (its life gone, by the state given or its last sample) goes to nobody,
    its death played by the game that runs it; but a part to its root's owner) */
 static int keeps_finish(Lobby *lb, const Obj *o, const NpObjPose *state, uint8_t to) {
@@ -892,10 +906,11 @@ static void run_objects(long long now) {
             }
             if (boss) {
                 /* (its owner 3 s in an event of its own (a cutscene its game alone plays), the boss neither attacking nor in its
-                   finish and its pose unchanged as long: to a game in none (Squadala's owner_in_own_cutscene, session.cpp
-                   2587-2608, row 164); never the nearer player below) */
+                   finish nor in a cut or wait of its own (own_cut: its intro is its owner's event on purpose) and its pose
+                   unchanged as long: to a game in none (Squadala's owner_in_own_cutscene, session.cpp 2587-2608, row 164); never
+                   the nearer player below) */
                 if (own->event_at && now - own->event_at >= BOSS_EVENT_MS && now - o->move_at >= BOSS_EVENT_MS &&
-                    !(o->has_pose && ((o->pose.state & NP_OBJ_STATE_ATTACKING) || dying(&o->pose)))) {
+                    !(o->has_pose && ((o->pose.state & NP_OBJ_STATE_ATTACKING) || dying(&o->pose) || own_cut(&o->pose)))) {
                     const uint8_t to = best_other(l, o, now, 1, 1);
                     if (to) ask(l, o, to, now);
                 }
